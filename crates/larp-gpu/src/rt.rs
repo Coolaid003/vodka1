@@ -2864,6 +2864,48 @@ fn remove_stale(stale: &[(u64, u64)]) {
     }
 }
 
+const INLINE_TITLES: usize = 32;
+
+/// Return true on the first visit to each title address in this bind.
+/// Slots can share an address but show different generations, so only
+/// the lookup in `readers` is shared, never the per-slot holds.
+fn heap_title_filter(slots: usize) -> impl FnMut(u64) -> bool {
+    let mut inline = [0; INLINE_TITLES];
+    let mut len = 0;
+    let mut index = crate::host::FastSet::default();
+    move |title| {
+        if index.is_empty() {
+            if inline[..len].contains(&title) {
+                return false;
+            }
+            if len < inline.len() {
+                inline[len] = title;
+                len += 1;
+                return true;
+            }
+            // Avoid repeated growth on a burst, but bound the initial
+            // reservation when many slots name the same few structures.
+            index.reserve(slots.min(64));
+            index.extend(inline.iter().copied());
+        }
+        index.insert(title)
+    }
+}
+
+#[test]
+fn heap_title_filter_matches_first_visits_across_the_inline_limit() {
+    let mut titles = vec![0, u64::MAX, 0, 1 << 32, u64::MAX];
+    for i in 1..=8 * INLINE_TITLES as u64 {
+        let title = i << 16;
+        titles.extend([title, 0, title, u64::MAX, 1 << 32]);
+    }
+    let mut first = heap_title_filter(titles.len() * 2);
+    let mut expected = BTreeSet::new();
+    for &title in titles.iter().chain(titles.iter().rev()) {
+        assert_eq!(first(title), expected.insert(title), "{title:#x}");
+    }
+}
+
 /// At a bind of a program that picks structures from the view heap (`shader_replace`, a
 /// `.views` file's `heap` line) on `list`: the slots made before the host side was ready are
 /// made, and the list keeps what every slot shows and the structure at its title address now
@@ -2892,7 +2934,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .unwrap_or_default();
     refresh_handles(unmade);
     let slots: Vec<_> = heap_slots().as_ref().map(|s| s.by_handle.values().cloned().collect()).unwrap_or_default();
-    let mut titles = BTreeSet::new();
+    let mut first_title = heap_title_filter(slots.len());
     let mut shown = 0usize;
     for (title, now) in slots {
         if let Some(now) = now {
@@ -2903,7 +2945,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                 list.keep(&now.resource);
             }
         }
-        if titles.insert(title) {
+        if first_title(title) {
             for g in readers(title) {
                 keep_generation(list, g);
             }
