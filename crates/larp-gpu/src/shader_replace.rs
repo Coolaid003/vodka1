@@ -345,13 +345,23 @@ pub(crate) fn identity() -> [u8; 32] {
 // for translated shaders. Both active lookups and manifest hashing use this.
 fn promoted_replacements_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
+    #[cfg(test)]
+    if PROMOTED_REPLACEMENTS_OFF.with(|c| c.get()) {
+        return false;
+    }
     larp_shader::emit::promote_bindings_enabled()
-        && *ENABLED.get_or_init(|| {
-            !matches!(
-                std::env::var("LARP_PROMOTED_REPLACEMENTS").as_deref().map(str::trim),
-                Ok("0" | "off" | "false")
-            )
-        })
+        && *ENABLED.get_or_init(|| promoted_replacements_switch(std::env::var("LARP_PROMOTED_REPLACEMENTS").ok().as_deref()))
+}
+
+/// `LARP_PROMOTED_REPLACEMENTS` (`None`: unset): on unless `0`, `off` or `false`.
+fn promoted_replacements_switch(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false"))
+}
+
+// The variable is read once per process; tests switch it per thread instead.
+#[cfg(test)]
+thread_local! {
+    static PROMOTED_REPLACEMENTS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Replacements {
@@ -1917,6 +1927,15 @@ mod tests {
             super::promoted_replacements_enabled()
         );
         assert!(folder.active(plain_key, false).is_some());
+        // With only LARP_PROMOTED_REPLACEMENTS off, the promoted replacement is bypassed
+        // and plain replacements stay active.
+        super::PROMOTED_REPLACEMENTS_OFF.with(|c| c.set(true));
+        let (promoted, plain) = (folder.active(promoted_key, false).is_none(), folder.active(plain_key, false).is_some());
+        super::PROMOTED_REPLACEMENTS_OFF.with(|c| c.set(false));
+        assert!(promoted && plain, "promoted bypassed: {promoted}, plain active: {plain}");
+        for (value, on) in [(None, true), (Some("1"), true), (Some(""), true), (Some("0"), false), (Some(" OFF "), false), (Some("False"), false)] {
+            assert_eq!(super::promoted_replacements_switch(value), on, "{value:?}");
+        }
 
         // Validate all 16 sidecar files for the 4 promoted replacements in `shaders/replace/`.
         let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
