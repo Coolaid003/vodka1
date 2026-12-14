@@ -108,10 +108,9 @@ export AUDIODRIVER=${AUDIODRIVER:-pulse}
 export PULSE_LATENCY_MSEC=${PULSE_LATENCY_MSEC:-60}
 export WINEpulse_driver=${WINEpulse_driver:-pipe}
 
-# FPS improvements (for NVIDIA RTX 5070 Ti):
-# LARP_FRAME_RATE=60 — cap at 60 FPS (better than uncap for GPU-bound during
-#   shader compilation; uncap showed ~22-28 FPS average because GPU drops)
-# LARP_SUBMIT_AHEAD=1 — FIFO submission worker, +10-15% FPS (works on NVIDIA)
+# FPS improvements:
+# LARP_FRAME_RATE=60 — cap at 60 FPS (safety net during OBS+Discord)
+# LARP_SUBMIT_AHEAD=1 — FIFO submission worker
 # LARP_DEFER_LISTS=auto — defer command list translation to larp threads
 export LARP_FRAME_RATE=${LARP_FRAME_RATE:-60}
 export LARP_SUBMIT_AHEAD=${LARP_SUBMIT_AHEAD:-1}
