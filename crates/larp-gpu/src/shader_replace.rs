@@ -341,6 +341,19 @@ pub(crate) fn identity() -> [u8; 32] {
     }
 }
 
+// Isolate the promoted replacement shaders without disabling promotion
+// for translated shaders. Both active lookups and manifest hashing use this.
+fn promoted_replacements_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    larp_shader::emit::promote_bindings_enabled()
+        && *ENABLED.get_or_init(|| {
+            !matches!(
+                std::env::var("LARP_PROMOTED_REPLACEMENTS").as_deref().map(str::trim),
+                Ok("0" | "off" | "false")
+            )
+        })
+}
+
 impl Replacements {
     fn needs_sidecar(&self, key: ReplacementKey, guarded: bool) -> bool {
         key == SHADOW && guarded && self.files.get(&key).is_some_and(|base| !structured_shadow(&base.bytes))
@@ -350,7 +363,7 @@ impl Replacements {
     /// must agree. A missing or refused sidecar never falls back to -O3.
     fn active(&self, key: ReplacementKey, use_od: bool) -> Option<&File> {
         let base = self.files.get(&key)?;
-        if base.uses_promoted_bindings() && !larp_shader::emit::promote_bindings_enabled() {
+        if base.uses_promoted_bindings() && !promoted_replacements_enabled() {
             return None;
         }
         if key == FACE_RIG && !face_rig_supported(
@@ -1898,11 +1911,12 @@ mod tests {
             assert!(folder.active(promoted_key, false).is_none());
             assert!(folder.active(plain_key, false).is_some());
         });
-        // With promotions enabled (unless `LARP_PROMOTE_BINDINGS=0` in process env), active matches flag.
+        // Both the global and replacement-specific switches must allow promotion.
         assert_eq!(
             folder.active(promoted_key, false).is_some(),
-            larp_shader::emit::promote_bindings_enabled()
+            super::promoted_replacements_enabled()
         );
+        assert!(folder.active(plain_key, false).is_some());
 
         // Validate all 16 sidecar files for the 4 promoted replacements in `shaders/replace/`.
         let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
