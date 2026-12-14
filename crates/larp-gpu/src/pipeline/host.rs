@@ -942,7 +942,7 @@ fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
         if item.is_empty() {
             continue;
         }
-        let hash = item.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+        let hash = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item).to_ascii_lowercase();
         if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             if !list.contains(&hash) {
                 list.push(hash);
@@ -957,6 +957,26 @@ fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
 /// Whether a pipeline with these shaders has a listed one (`lean_shader_list`).
 fn listed_lean(shaders: &[Arc<Shader>], list: &[String]) -> bool {
     !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash))
+}
+
+/// Why a new host pipeline runs its unpromoted translation, if it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The v0.7.3 NVIDIA sun-tile guard.
+    SunTile,
+    /// A shader listed in `LARP_LEAN_SHADERS`.
+    Listed,
+}
+
+/// What [`HostPipeline::new`] builds with: the sun-tile guard first, then the list.
+fn lean_for(shaders: &[Arc<Shader>], host_nvidia: bool, list: &[String]) -> Option<Lean> {
+    if nvidia_lean_compute_guard(shaders, host_nvidia) {
+        Some(Lean::SunTile)
+    } else if listed_lean(shaders, list) {
+        Some(Lean::Listed)
+    } else {
+        None
+    }
 }
 
 /// Retry only an invalid layout that still has promotions to remove.
@@ -981,15 +1001,14 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let lean = nvidia_lean_compute_guard(shaders, larp_shader::emit::host_nvidia());
-        if lean {
+        let lean = lean_for(shaders, larp_shader::emit::host_nvidia(), lean_shader_list());
+        if lean == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
             });
         }
-        let listed = !lean && listed_lean(shaders, lean_shader_list());
-        if listed {
+        if lean == Some(Lean::Listed) {
             // Once per listed shader: a shared vertex shader can be in thousands of pipelines.
             static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -1000,7 +1019,7 @@ impl HostPipeline {
                 }
             }
         }
-        Self::build(shaders, g, quad, false, lean || listed)
+        Self::build(shaders, g, quad, false, lean.is_some())
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
@@ -2418,9 +2437,10 @@ mod tests {
         assert!(parse_lean_shaders(None).is_empty());
         assert!(parse_lean_shaders(Some("  ")).is_empty());
         assert_eq!(
-            // A valid hash, its duplicate, a second one in upper case, 17 digits, junk, too short.
+            // A valid hash, its duplicate, a second one in upper case, 17 digits, a doubled
+            // prefix, junk, too short.
             parse_lean_shaders(Some(
-                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 nope 1234"
+                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 0x0x2620618869072a85 nope 1234"
             )),
             vec!["2620618869072a85".to_owned(), "eb9a057a81d18c42".to_owned()]
         );
@@ -2435,6 +2455,24 @@ mod tests {
         assert!(listed_lean(&[guard_shader("compute", "eb9a057a81d18c42")], &list));
         assert!(!listed_lean(&[vs.clone()], &list));
         assert!(!listed_lean(&[vs, ps], &[]));
+    }
+
+    #[test]
+    fn new_pipelines_choose_the_sun_tile_guard_then_the_list() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42,2f03a2df10503cef"));
+        let sun = [guard_shader("compute", "2f03a2df10503cef")];
+        let listed = [guard_shader("vertex", "1111222233334444"), guard_shader("pixel", "eb9a057a81d18c42")];
+        let other = [guard_shader("compute", "1111222233334444")];
+        // The guard wins on NVIDIA even when its shader is also listed.
+        assert_eq!(lean_for(&sun, true, &list), Some(Lean::SunTile));
+        // Off NVIDIA a listed sun-tile shader still runs unpromoted through the list.
+        assert_eq!(lean_for(&sun, false, &list), Some(Lean::Listed));
+        assert_eq!(lean_for(&sun, false, &[]), None);
+        for nvidia in [false, true] {
+            assert_eq!(lean_for(&listed, nvidia, &list), Some(Lean::Listed));
+            assert_eq!(lean_for(&listed, nvidia, &[]), None);
+            assert_eq!(lean_for(&other, nvidia, &list), None);
+        }
     }
 
     #[test]
