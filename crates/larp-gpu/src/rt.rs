@@ -83,8 +83,9 @@
 //! aligned slots of actual dispatches on those refits. No bytes are cached for
 //! reuse across calls. These counts include recordings a caller later abandons.
 //! With `LARP_CARD_TIMES=1`, compare the two decoder passes on the same route.
-//! Their queue times include full builds and only cover lists that land. Ignore
-//! intervals with dropped marks. Repeated addresses alone cannot prove reuse is safe.
+//! Their queue times include full builds and only cover lists that land. A
+//! missed decoder boundary suppresses both times on that queue for the report.
+//! Repeated addresses alone cannot prove reuse is safe.
 //!
 //! **Memory where it is used.** The blocks of the title's structure memory and the positions'
 //! pool are named by addresses that must not change, and are used in a small part of their

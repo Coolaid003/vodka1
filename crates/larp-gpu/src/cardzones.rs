@@ -199,6 +199,35 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// A decoder start or end could not be timestamped on this recording.
+    #[cfg(feature = "diagnostics")]
+    missed_decoder: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+fn decoder(name: &str) -> bool {
+    use crate::rt::{INDEX_DECODE_ZONE, POSITION_DECODE_ZONE};
+    matches!(name, INDEX_DECODE_ZONE | POSITION_DECODE_ZONE)
+}
+
+impl Marks {
+    fn reset(&mut self) {
+        self.marks.clear();
+        (self.on, self.closed, self.probed) = (false, 0, false);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.missed_decoder = false;
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn missed(&mut self, name: &str) {
+        // A dropped boundary can hide a pass or charge the rest of the
+        // list to the last decoder. Count it when the list lands.
+        if decoder(name) || self.marks.last().is_some_and(|last| decoder(&last.name)) {
+            self.missed_decoder = true;
+        }
+    }
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -223,9 +252,7 @@ impl OnList {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
-        let mut m = self.marks();
-        m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        self.marks().reset();
     }
 }
 
@@ -307,6 +334,8 @@ fn marked(
         return;
     }
     if m.marks.len() == limit() {
+        #[cfg(feature = "diagnostics")]
+        m.missed(&name);
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -672,7 +701,11 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
     if times() {
-        sum(queue, &m.marks, t);
+        SUMS[queue]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(QueueSums::default)
+            .add(&m, t);
         // The list's end: its close, or behind the read-back a close that
         // measured it took first, so that the time to the next list holds
         // one read-back as any list's does.
@@ -723,22 +756,67 @@ struct Sum {
 }
 
 /// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+static SUMS: [Mutex<Option<QueueSums>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
-        };
-        s.stretches += 1;
-        s.ticks += ticks;
-        s.longest = s.longest.max(ticks);
+#[derive(Default)]
+struct QueueSums {
+    zones: std::collections::HashMap<String, Sum>,
+    #[cfg(feature = "diagnostics")]
+    missed_decoder: bool,
+}
+
+impl QueueSums {
+    /// Keep completeness and ticks in the same reporting interval.
+    fn add(&mut self, list: &Marks, t: &[u64]) {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.missed_decoder |= list.missed_decoder;
+        }
+        for (k, mark) in list.marks.iter().enumerate() {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            let s = match self.zones.get_mut(mark.name.as_ref()) {
+                Some(s) => s,
+                None => self.zones.entry(mark.name.as_ref().to_owned()).or_default(),
+            };
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+        }
     }
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn decoder_marks_must_cover_both_boundaries_of_landed_work() {
+    use crate::rt::{INDEX_DECODE_ZONE, POSITION_DECODE_ZONE};
+    let mark = |name: &'static str| Mark {
+        scope: None,
+        name: Cow::Borrowed(name),
+    };
+    let mut list = Marks::default();
+    let mut queue = QueueSums::default();
+    list.marks.push(mark(INDEX_DECODE_ZONE));
+    list.missed("next pass");
+    queue.add(&list, &[0, 507]);
+    assert!(queue.missed_decoder);
+    assert_eq!(queue.zones[INDEX_DECODE_ZONE].ticks, 507);
+
+    list.reset();
+    list.marks
+        .extend([mark(POSITION_DECODE_ZONE), mark("next pass")]);
+    list.missed("unrelated");
+    let mut other = QueueSums::default();
+    other.add(&list, &[0, 7, 507]);
+    assert!(!other.missed_decoder);
+    assert_eq!(other.zones[POSITION_DECODE_ZONE].ticks, 7);
+    queue.add(&list, &[0, 7, 507]);
+    assert!(queue.missed_decoder);
+
+    list.reset();
+    list.marks.push(mark("other"));
+    list.missed(INDEX_DECODE_ZONE);
+    other.add(&list, &[0, 123]);
+    assert!(other.missed_decoder);
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
@@ -884,12 +962,21 @@ pub(crate) fn report() {
     for queue in 0..2 {
         let hz = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(totals) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
         let Some(hz) = hz else {
             continue;
         };
+        #[cfg(feature = "diagnostics")]
+        if totals.missed_decoder {
+            tracing::debug!(
+                queue,
+                frames,
+                "host ray tracing: skipping decoder GPU times due to dropped marks"
+            );
+        }
+        let sums = totals.zones;
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
@@ -900,10 +987,7 @@ pub(crate) fn report() {
             }
             // Small decoder passes can fall outside the forty heaviest zones.
             #[cfg(feature = "diagnostics")]
-            if matches!(
-                name.as_str(),
-                crate::rt::INDEX_DECODE_ZONE | crate::rt::POSITION_DECODE_ZONE
-            ) {
+            if !totals.missed_decoder && decoder(name) {
                 tracing::debug!(
                     pass = name.as_str(),
                     queue,
