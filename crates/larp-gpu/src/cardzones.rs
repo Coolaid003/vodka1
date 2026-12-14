@@ -898,6 +898,22 @@ pub(crate) fn report() {
             if matches!(name.as_str(), "aa-A" | "aa-B" | "ab-A" | "ab-B") {
                 tracing::info!(arm = name.as_str(), queue, hz, ticks = s.ticks, samples = s.stretches, "live RCAS dispatch timing");
             }
+            // Small decoder passes can fall outside the forty heaviest zones.
+            #[cfg(feature = "diagnostics")]
+            if matches!(
+                name.as_str(),
+                crate::rt::INDEX_DECODE_ZONE | crate::rt::POSITION_DECODE_ZONE
+            ) {
+                tracing::debug!(
+                    pass = name.as_str(),
+                    queue,
+                    hz,
+                    ticks = s.ticks,
+                    stretches = s.stretches,
+                    frames,
+                    "host ray tracing: decoder GPU time since the last report"
+                );
+            }
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
