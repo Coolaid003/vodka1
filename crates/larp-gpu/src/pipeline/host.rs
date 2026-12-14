@@ -2545,6 +2545,76 @@ mod tests {
         });
         let params = root.finish();
         let flags = root_flags(false, true, true, false, true);
+        // SAFETY: root owns all the parameters and their ranges.
+        unsafe { serialize_test_root(params, flags) };
+    }
+
+    #[test]
+    fn root_tables_serialize_like_boxed_ranges() {
+        for count in [1, 8, 9, 16] {
+            let mut root = RootParameters::default();
+            let mut ranges = Vec::new();
+            let mut legacy = Vec::new();
+            for i in 0..count {
+                let (kind, flags) = match i % 3 {
+                    0 => (
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                    ),
+                    1 => (
+                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    ),
+                    _ => (
+                        D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                    ),
+                };
+                let range = D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: kind,
+                    NumDescriptors: 1 + i % 4,
+                    BaseShaderRegister: 4 * i,
+                    RegisterSpace: 2,
+                    Flags: flags,
+                    OffsetInDescriptorsFromTableStart: 0,
+                };
+                let visibility = if i % 2 == 0 {
+                    D3D12_SHADER_VISIBILITY_VERTEX
+                } else {
+                    D3D12_SHADER_VISIBILITY_PIXEL
+                };
+                root.push_table(visibility, range);
+                // v0.7.2 gave each range a stable address before pushing its table.
+                ranges.push(Box::new(range));
+                legacy.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: &**ranges.last().unwrap(),
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
+            }
+            let flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+            // SAFETY: ranges and root keep both sets of table pointers live.
+            unsafe {
+                assert_eq!(
+                    serialize_test_root(&legacy, flags),
+                    serialize_test_root(root.finish(), flags),
+                    "{count} tables"
+                );
+            }
+        }
+    }
+
+    /// # Safety
+    /// Each table in `params` must point to live ranges for the duration of the call.
+    unsafe fn serialize_test_root(
+        params: &[D3D12_ROOT_PARAMETER1],
+        flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    ) -> Vec<u8> {
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -2559,10 +2629,15 @@ mod tests {
         };
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
-        // SAFETY: live stack description with valid pointers.
-        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
-        assert!(res.is_ok(), "root signature serialization failed: {res:?}");
-        assert!(blob.is_some());
+        // SAFETY: the caller keeps the ranges live and desc borrows params.
+        unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) }
+            .unwrap();
+        let blob = blob.unwrap();
+        // SAFETY: serialization returned a live blob.
+        let len = unsafe { blob.GetBufferSize() };
+        assert!(len > 0);
+        // SAFETY: the blob owns its reported bytes until after the copy.
+        unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), len).to_vec() }
     }
 
     /// Builds a minimal DXBC container holding the given `(fourcc, data)` parts.
