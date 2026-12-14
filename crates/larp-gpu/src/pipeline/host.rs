@@ -917,6 +917,48 @@ fn nvidia_lean_compute_guard(shaders: &[Arc<Shader>], host_nvidia: bool) -> bool
     host_nvidia && matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+/// Shader hashes from `LARP_LEAN_SHADERS` (issue #2171): a pipeline with any of
+/// them runs every stage unpromoted and unreplaced, like the NVIDIA sun-tile
+/// guard, on any GPU. The unpromoted translation is made on first use, so
+/// narrowing down a promoted-binding artifact needs no Prepare Shaders run,
+/// unlike `LARP_PROMOTE_BINDINGS=0`.
+fn lean_shader_list() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = parse_lean_shaders(std::env::var("LARP_LEAN_SHADERS").ok().as_deref());
+        if !list.is_empty() {
+            tracing::info!(?list, "LARP_LEAN_SHADERS: these shaders run with unpromoted bindings");
+        }
+        list
+    })
+}
+
+/// The 16-digit hex hashes in `value`, separated by commas, semicolons or
+/// whitespace. A `0x` prefix and case are ignored; anything else is skipped
+/// with a warning.
+fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
+    let mut list = Vec::new();
+    for item in value.unwrap_or("").split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let hash = item.trim_start_matches("0x").trim_start_matches("0X").to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !list.contains(&hash) {
+                list.push(hash);
+            }
+        } else {
+            tracing::warn!(item, "LARP_LEAN_SHADERS: skipped, not a 16-digit shader hash");
+        }
+    }
+    list
+}
+
+/// Whether a pipeline with these shaders has a listed one (`lean_shader_list`).
+fn listed_lean(shaders: &[Arc<Shader>], list: &[String]) -> bool {
+    !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash))
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
@@ -946,7 +988,19 @@ impl HostPipeline {
                 tracing::info!(?shaders, "v0.7.3 NVIDIA sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, false, lean)
+        let listed = !lean && listed_lean(shaders, lean_shader_list());
+        if listed {
+            // Once per listed shader: a shared vertex shader can be in thousands of pipelines.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for s in shaders.iter().filter(|s| lean_shader_list().contains(&s.hash)) {
+                if !seen.contains(&s.hash) {
+                    seen.push(s.hash.clone());
+                    tracing::info!(?shaders, "LARP_LEAN_SHADERS: first pipeline with {} uses unpromoted bindings", s.hash);
+                }
+            }
+        }
+        Self::build(shaders, g, quad, false, lean || listed)
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
@@ -2357,6 +2411,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn lean_shader_list_parses_hashes_and_skips_the_rest() {
+        assert!(parse_lean_shaders(None).is_empty());
+        assert!(parse_lean_shaders(Some("  ")).is_empty());
+        assert_eq!(
+            // A valid hash, its duplicate, a second one in upper case, 17 digits, junk, too short.
+            parse_lean_shaders(Some(
+                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 nope 1234"
+            )),
+            vec!["2620618869072a85".to_owned(), "eb9a057a81d18c42".to_owned()]
+        );
+    }
+
+    #[test]
+    fn listed_lean_matches_any_stage_of_the_pipeline() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42"));
+        let vs = guard_shader("vertex", "1111222233334444");
+        let ps = guard_shader("pixel", "eb9a057a81d18c42");
+        assert!(listed_lean(&[vs.clone(), ps.clone()], &list));
+        assert!(listed_lean(&[guard_shader("compute", "eb9a057a81d18c42")], &list));
+        assert!(!listed_lean(&[vs.clone()], &list));
+        assert!(!listed_lean(&[vs, ps], &[]));
     }
 
     #[test]
