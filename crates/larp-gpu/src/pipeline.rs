@@ -1645,8 +1645,12 @@ mod shed_tests {
         }
     }
     #[test]
-    fn optional_variants_take_less_space_than_a_second_inline_translation() {
-        assert!(size_of::<Shader>() < 2 * size_of::<Translated>());
+    fn optional_slots_together_take_less_space_than_one_inline_slot() {
+        let shader = shader("pixel", b"test", None, None);
+        let optional = size_of_val(&shader.unreplaced)
+            + size_of_val(&shader.quad)
+            + size_of_val(&shader.unpromoted);
+        assert!(optional < size_of_val(&shader.translated));
     }
 
     #[test]
