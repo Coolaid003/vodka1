@@ -220,6 +220,16 @@ impl Marks {
         }
     }
 
+    fn set_stamps(&mut self, stamps: Option<Stamps>, _name: &str) {
+        self.stamps = stamps;
+        self.on = self.stamps.is_some();
+        // A later mark can retry allocation on the same list.
+        #[cfg(feature = "diagnostics")]
+        if !self.on {
+            self.missed(_name);
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn missed(&mut self, name: &str) {
         // A dropped boundary can hide a pass or charge the rest of the
@@ -327,8 +337,7 @@ fn marked(
     if m.marks.is_empty() {
         m.on = times() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
-            m.on = m.stamps.is_some();
+            m.set_stamps(stamps(limit() as u32 + 2), &name);
         }
     }
     if !m.on {
@@ -696,6 +705,16 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
+        // If every allocation failed, this landed list still makes the
+        // queue's decoder times incomplete. Abandoned lists never get here.
+        #[cfg(feature = "diagnostics")]
+        if m.missed_decoder && times() {
+            SUMS[queue]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(QueueSums::default)
+                .missed_decoder = true;
+        }
         return;
     };
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
@@ -818,6 +837,25 @@ fn decoder_marks_must_cover_both_boundaries_of_landed_work() {
     list.missed(INDEX_DECODE_ZONE);
     other.add(&list, &[0, 123]);
     assert!(other.missed_decoder);
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn missed_first_decoder_survives_a_timestamp_retry_until_reset() {
+    use crate::rt::{INDEX_DECODE_ZONE, POSITION_DECODE_ZONE};
+    let mut list = Marks::default();
+    list.set_stamps(None, INDEX_DECODE_ZONE);
+    assert!(!list.on);
+    list.marks.push(Mark {
+        scope: None,
+        name: Cow::Borrowed(POSITION_DECODE_ZONE),
+    });
+    let mut queue = QueueSums::default();
+    queue.add(&list, &[0, 7]);
+    assert!(queue.missed_decoder);
+    assert_eq!(queue.zones[POSITION_DECODE_ZONE].ticks, 7);
+    list.reset();
+    assert!(!list.missed_decoder);
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
