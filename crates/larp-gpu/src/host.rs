@@ -2205,7 +2205,8 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
                 Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
                 result => result?,
             };
-            let desc = adapter.GetDesc1()?;
+            let mut desc = adapter.GetDesc1()?;
+            unspoof_vendor(&mut desc);
             if desc.VendorId != 0x1002
                 || !hardware_adapter(&desc)
                 || desc.Flags & DXGI_ADAPTER_FLAG_REMOTE.0 as u32 != 0
