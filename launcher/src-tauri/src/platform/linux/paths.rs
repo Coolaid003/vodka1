@@ -220,13 +220,20 @@ pub(crate) struct Install {
 impl Install {
     pub(crate) fn resolve(env: &Environment, pack: &Path) -> Result<Self> {
         let exe = env::current_exe()?;
-        let dev = cfg!(debug_assertions)
-            .then(|| env.path("VODKA_DEV_ROOT"))
-            .flatten();
-        let root = dev
-            .as_deref()
-            .unwrap_or(exe.parent().context("Missing launcher directory")?);
-        Self::at(env, root, pack, dev.is_some())
+        let exe_dir = exe.parent().context("Missing launcher directory")?;
+        if let Some(root) = cfg!(debug_assertions).then(|| env.path("VODKA_DEV_ROOT")).flatten() {
+            return Self::at(env, &root, pack, true);
+        }
+        if is_install_root(exe_dir) {
+            // A launcher beside linux/ is a complete install.
+            return Self::at(env, exe_dir, pack, false);
+        }
+        if let Some(root) = ancestor_install_root(exe_dir) {
+            // A nested binary (target/debug inside a checkout) belongs to
+            // the dev tree that contains it.
+            return Self::at(env, &root, pack, true);
+        }
+        Self::at(env, exe_dir, pack, false)
     }
     fn at(env: &Environment, root: &Path, pack: &Path, dev: bool) -> Result<Self> {
         let root = env.expand(root)?.canonicalize()?;
@@ -298,6 +305,28 @@ impl Install {
     }
 }
 
+/// A directory owns the launcher when all three scripts are real files.
+fn is_install_root(dir: &Path) -> bool {
+    let scripts = dir.join("linux");
+    ["run.sh", "setup.sh", "common.sh"].into_iter().all(|name| {
+        let file = scripts.join(name);
+        file.is_file() && file.canonicalize().is_ok_and(|c| c == file)
+    })
+}
+/// Walk up from the launcher's own directory toward the checkout root.
+/// The launcher's own directory is checked separately, because a launcher
+/// beside linux/ is a complete install, not a dev tree.
+fn ancestor_install_root(exe_dir: &Path) -> Option<PathBuf> {
+    let mut dir = exe_dir.parent()?.to_owned();
+    for _ in 0..12 {
+        if is_install_root(&dir) {
+            return Some(dir);
+        }
+        dir = dir.parent()?.to_owned();
+    }
+    None
+}
+
 pub(crate) fn system_language() -> Option<String> {
     locale(
         ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -326,7 +355,7 @@ mod tests {
         );
     }
     #[test]
-    fn no_ancestor_discovery_or_escaping_scripts() {
+    fn at_rejects_broken_scripts_without_ancestor_discovery() {
         let t = tempfile::tempdir().unwrap();
         let r = t.path();
         let scripts = r.join("linux");
@@ -339,6 +368,28 @@ mod tests {
         assert!(Install::at(&env, &scripts, Path::new(""), true).is_err());
         assert!(Install::at(&env, r, Path::new(""), true).is_err());
         assert!(!scripts.join("executed").exists());
+    }
+    #[test]
+    fn nested_launcher_discovers_the_checkout_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let scripts = root.join("linux");
+        std::fs::create_dir_all(&scripts).unwrap();
+        for n in ["run.sh", "setup.sh", "common.sh"] {
+            std::fs::write(scripts.join(n), "#!/bin/bash\n").unwrap();
+        }
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        let nested = std::fs::canonicalize(root.join("target/debug")).unwrap();
+        assert!(is_install_root(&root));
+        assert!(!is_install_root(&nested));
+        assert_eq!(ancestor_install_root(&nested), Some(root));
+    }
+    #[test]
+    fn bare_directories_have_no_install_root_above() {
+        let t = tempfile::tempdir().unwrap();
+        let bare = std::fs::canonicalize(t.path()).unwrap();
+        assert!(!is_install_root(&bare));
+        assert!(ancestor_install_root(&bare).is_none());
     }
 }
 
