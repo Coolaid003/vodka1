@@ -1,5 +1,6 @@
 use std::{
     cmp::Ordering,
+    collections::BTreeSet,
     fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
@@ -14,13 +15,29 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::config::Config;
 
 mod history;
 mod install;
 pub use history::previous_releases;
 
 pub const REPO: &str = "skuza-oss/vodka";
+
+/// Read the release stamp without executing the configured runtime.
+pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_RELEASE_MEMBER {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_RELEASE_MEMBER + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != meta.len() {
+        return None;
+    }
+    let stamp = history::build_stamp(&bytes).ok()?;
+    Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
+}
 
 /// Where releases are published. GitHub is asked first; the mirror on
 /// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
@@ -266,6 +283,7 @@ fn allowed_update_url(url: &str) -> bool {
             | "release-assets.githubusercontent.com"
             | "uploads.github.com"
             | "git.gtahub.st"
+            | "lucia.st"
     )
 }
 
@@ -451,6 +469,37 @@ fn download_verified_zip(
     Ok(temp)
 }
 
+// Restrict shader-pack extraction to an explicit safe allowlist of current and
+// planned plain-text declaration extensions (never a denylist that could miss
+// shell-handled formats like .msc/.sct/.msix). shader_inventory also requires
+// a nonempty, matching DXIL in the same ZIP.
+fn update_shader_name(name: &str) -> bool {
+    let Some(ext) = crate::pcsetup::shaders::shader_extension(name) else {
+        return false;
+    };
+    !name.bytes().any(|b| b.is_ascii_uppercase())
+        && matches!(
+            ext,
+            "dxil"
+                | "views"
+                | "interface"
+                | "cbvs"
+                | "srvs"
+                | "tsrvs"
+                | "tuavs"
+                | "uavs"
+                | "samplers"
+                | "roots"
+                | "bindings"
+                | "meta"
+                | "manifest"
+                | "json"
+                | "toml"
+                | "txt"
+                | "cfg"
+        )
+}
+
 /// Relative path allowed to be extracted from a VODKA release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
@@ -490,16 +539,131 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             let name = file.as_os_str().to_str()?;
             if name == "nvidia-od" {
                 let nested = iter.next()?.as_os_str().to_str()?;
-                if nested != "191ecaed66eea3b1.compute.dxil" {
+                if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != nested {
                     return None;
                 }
-            } else if !crate::pcsetup::release_shader_name(name) {
+            } else if !update_shader_name(name) {
                 return None;
             }
             iter.next().is_none().then_some(clean)
         }
         _ => None,
     }
+}
+
+// Inspect the incoming release, never the running launcher's list: rollback
+// and forward updates legitimately have different shader sets. Do not let
+// the extraction allowlist silently discard a new kind of declaration.
+fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
+    let mut archive = ZipArchive::new(file)?;
+    let mut names = BTreeSet::new();
+    for i in 0..archive.len() {
+        let member = archive.by_index_raw(i)?;
+        let name = member.name().replace('\\', "/");
+        let name = name.trim_start_matches("./");
+        if member.is_dir() || !name.starts_with("shader-replace/") {
+            continue;
+        }
+        let path = allowed_release_entry(name)
+            .with_context(|| format!("Unsupported shader file {name}. Extract the complete release manually."))?;
+        let rel = path.strip_prefix("shader-replace")?;
+        ensure!(member.size() != 0 && name == name.to_ascii_lowercase(), "Invalid shader file {name}");
+        names.insert(rel.to_owned());
+    }
+    ensure!(!names.is_empty(), "Release is missing shader-replace");
+    for name in &names {
+        let dxil = Path::new(name.file_name().context("Missing shader name")?).with_extension("dxil");
+        ensure!(names.contains(&dxil), "Orphaned shader file {}", name.display());
+    }
+    Ok(names)
+}
+
+// As in install::Journal, restoring must not clobber a file that arrived
+// during restart. Use a rename on Windows, including on non-NTFS volumes.
+fn restore_shader(saved: &Path, dest: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
+        // SAFETY: both nul-terminated path strings live until the call returns.
+        unsafe { MoveFileW(&HSTRING::from(saved.as_os_str()), &HSTRING::from(dest.as_os_str())) }?;
+    }
+    #[cfg(not(windows))]
+    fs::hard_link(saved, dest)?;
+    Ok(())
+}
+
+// The installation journal has already retired known release files. Move
+// remaining pack-shaped files from other versions/forks out of the search
+// path, including a no-longer-shipped -Od variant. Keep unknown user files
+// recoverable. Failure here or in restart also rolls back the outer journal.
+fn restart_with_clean_pack(
+    root: &Path,
+    incoming: &BTreeSet<PathBuf>,
+    restart: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let dir = root.join("shader-replace");
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let rel = PathBuf::from(entry.file_name());
+        let lower = rel.to_string_lossy().to_ascii_lowercase();
+        if !incoming.contains(Path::new(&lower))
+            && (crate::pcsetup::release_shader_name(&lower)
+                || rel.to_str().is_some_and(update_shader_name)
+                || lower == ".shader-pack-version")
+            && entry.file_type()?.is_file()
+        {
+            stale.push(rel);
+        }
+    }
+    let od = Path::new(crate::pcsetup::SHADOW_OD);
+    if !incoming.contains(od) {
+        let parent = dir.join("nvidia-od");
+        if parent.try_exists()? {
+            let meta = fs::symlink_metadata(&parent)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(meta.file_attributes() & 0x400 == 0, "Linked nvidia-od directory");
+            }
+            ensure!(meta.is_dir(), "Invalid nvidia-od directory");
+            if dir.join(od).try_exists()? && fs::symlink_metadata(dir.join(od))?.is_file() {
+                stale.push(od.to_owned());
+            }
+        }
+    }
+    if stale.is_empty() {
+        return restart();
+    }
+    let backup = tempfile::Builder::new().prefix("vodka-previous-shaders-").tempdir_in(root)?;
+    if stale.iter().any(|p| p == od) {
+        fs::create_dir(backup.path().join("nvidia-od"))?;
+    }
+    let mut moved = Vec::new();
+    let result = (|| {
+        for rel in &stale {
+            fs::rename(dir.join(rel), backup.path().join(rel))
+                .with_context(|| format!("Moving stale shader {}", rel.display()))?;
+            moved.push(rel);
+        }
+        restart()
+    })();
+    if let Err(error) = result {
+        let mut failed = false;
+        for rel in moved.into_iter().rev() {
+            let saved = backup.path().join(rel);
+            // Never overwrite an intervening file during recovery.
+            if restore_shader(&saved, &dir.join(rel)).is_err() {
+                failed = true;
+            }
+        }
+        if failed {
+            bail!("{error:#}. Previous shaders retained in {}", backup.keep().display());
+        }
+        return Err(error);
+    }
+    let _ = backup.keep();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -534,6 +698,10 @@ impl CloseGate {
 }
 
 static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
+
+pub(crate) fn begin_file_transaction() -> Result<std::sync::MutexGuard<'static, bool>> {
+    CLOSE_GATE.begin_install()
+}
 
 pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
@@ -584,17 +752,14 @@ impl UpdateTarget<'_> {
             self.root()? == original_root,
             "Could not determine VODKA install directory"
         );
-        // The bundle runs the launcher next to vodka.exe, linux/ and
-        // shader-replace/. A launcher that already sits in the root is
-        // relaunched so its own .old cleanup runs; a dev build or portable
-        // copy from elsewhere hands off to the canonical copy in the root.
-        let relaunch_current = self
-            .current
-            .parent()
-            .and_then(|dir| dir.canonicalize().ok())
-            == Some(original_root.to_path_buf());
-        install::apply(package, original_root, Some(self.current), move |target| {
-            launch(if relaunch_current { self.current } else { target })
+        // A different user's portable launcher can share either directory.
+        // Hold both locks through replacement, restart and any rollback.
+        let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
+        install::apply(package, original_root, Some(self.current), |_| {
+            // The journal replaces this exact executable too. Relaunch it so
+            // portable paths and renamed launchers retain their .old cleanup.
+            // Only its bootstrap may migrate legacy settings.
+            launch(self.current)
         })?;
         Ok(())
     }
@@ -620,12 +785,13 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
     let install_dir = target.root()?;
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<install::Package> {
+    let download = |info: &UpdateInfo| -> Result<(install::Package, BTreeSet<PathBuf>)> {
         let temp = download_verified_zip(app, &client, info, &install_dir)?;
+        let shaders = shader_inventory(temp.reopen()?)?;
         let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        install::unpack(archive, version)
+        Ok((install::unpack(archive, version)?, shaders))
     };
-    let package = match download(&info) {
+    let (package, shaders) = match download(&info) {
         Ok(package) => package,
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
@@ -646,7 +812,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         Err(error) => return Err(error),
     };
 
-    let transaction = CLOSE_GATE.begin_install()?;
+    let transaction = begin_file_transaction()?;
     emit_progress(
         app,
         "installing",
@@ -654,55 +820,9 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         0,
         None,
     );
-
-    // Detailed logging for Update & Restart debug
-    eprintln!("[UPDATE-RESTART] === Starting install_and_restart ===");
-    eprintln!("[UPDATE-RESTART] current_exe = {}", current_exe.display());
-    eprintln!("[UPDATE-RESTART] install_dir = {}", install_dir.display());
-    eprintln!("[UPDATE-RESTART] selected = {}", core_exe.display());
-    eprintln!("[UPDATE-RESTART] base = {}", base.display());
-    eprintln!("[UPDATE-RESTART] package.launcher = {:?}", package.launcher.as_ref().map(|b| b.len()));
-
-    // Capture environment before apply
-    let env_before: Vec<String> = std::env::vars_os()
-        .map(|(k, v)| {
-            let k = k.to_string_lossy().into_owned();
-            let v = v.to_string_lossy().into_owned();
-            format!("{}={}", k, v)
-        })
-        .collect();
-    eprintln!("[UPDATE-RESTART] env count = {}", env_before.len());
-    for key in &["WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_RUNTIME_DIR", "GDK_BACKEND", "PATH"] {
-        if let Some(entry) = env_before.iter().find(|e| e.starts_with(&format!("{}=", key))) {
-            eprintln!("[UPDATE-RESTART] env[{}] = {}", key, entry);
-        } else {
-            eprintln!("[UPDATE-RESTART] env[{}] = UNSET", key);
-        }
-    }
-
+    crate::save_import::before_update(base, &info.latest_version)
+        .context("Backing up saves before installing the update")?;
     target.apply(&install_dir, package, |exe| {
-        eprintln!("[UPDATE-RESTART] === Inside apply closure ===");
-        eprintln!("[UPDATE-RESTART] spawned exe = {}", exe.display());
-        eprintln!("[UPDATE-RESTART] exe.is_file() = {}", exe.is_file());
-
-        // Capture environment at spawn time
-        let env_spawn: Vec<(String, String)> = std::env::vars_os()
-            .map(|(k, v)| {
-                let k = k.to_string_lossy().into_owned();
-                let v = v.to_string_lossy().into_owned();
-                (k, v)
-            })
-            .collect();
-
-        let keys = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_RUNTIME_DIR", "GDK_BACKEND"];
-        for key in &keys {
-            if let Some((k, v)) = env_spawn.iter().find(|(k, _)| **k == **key) {
-                eprintln!("[UPDATE-RESTART] spawn env[{}] = {}", k, v);
-            } else {
-                eprintln!("[UPDATE-RESTART] spawn env[{}] = UNSET", key);
-            }
-        }
-
         emit_progress(
             app,
             "restarting",
@@ -710,24 +830,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             0,
             None,
         );
-
-        eprintln!("[UPDATE-RESTART] calling process::command(exe).spawn()...");
-        install::ensure_execute(exe).context("Fixing execute permission before spawn")?;
-        let mut cmd = process::command(exe);
-        eprintln!("[UPDATE-RESTART] command path = {}", cmd.get_program().display());
-        let result = cmd
-            .spawn()
-            .with_context(|| {
-                let path = exe.display().to_string();
-                format!("Relaunching {} (path.is_file={})", path, exe.is_file())
-            });
-
-        match &result {
-            Ok(_) => eprintln!("[UPDATE-RESTART] spawn SUCCESS"),
-            Err(e) => eprintln!("[UPDATE-RESTART] spawn FAILED: {}", e),
-        }
-        result?;
-        Ok(())
+        restart_with_clean_pack(&install_dir, &shaders, || crate::instance::restart(app, exe))
     })?;
     drop(transaction);
     app.exit(0);
@@ -874,6 +977,33 @@ mod tests {
         assert!(target.root().is_err());
         assert_eq!(fs::read(&current).unwrap(), b"launcher");
         assert!(!base.join(launcher_name()).exists());
+    }
+
+    #[test]
+    fn shared_install_cannot_be_replaced_while_either_directory_is_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let current = base.join("launcher.exe");
+        let runtime = base.join("runtime");
+        fs::create_dir(&runtime).unwrap();
+        let core = runtime.join("vodka.exe");
+        fs::write(&current, b"launcher").unwrap();
+        fs::write(&core, b"core").unwrap();
+        let target = UpdateTarget { base, current: &current, selected: &core, rollback: false };
+        let root = target.root().unwrap();
+        for busy in [base, runtime.as_path()] {
+            let _playing = crate::instance::lock_install(busy).unwrap();
+            let error = target.apply(&root, update_package(), |_| panic!("restarted")).unwrap_err();
+            assert!(error.to_string().contains("already in use"));
+            assert_eq!(fs::read(&current).unwrap(), b"launcher");
+            assert_eq!(fs::read(&core).unwrap(), b"core");
+        }
+        target.apply(&root, update_package(), |_| {
+            assert!(crate::instance::lock_install(base).is_err());
+            assert!(crate::instance::lock_install(&runtime).is_err());
+            Ok(())
+        }).unwrap();
+        assert!(crate::instance::lock_install(&runtime).is_ok());
     }
 
     #[test]
@@ -1099,6 +1229,188 @@ mod tests {
     }
 
     #[test]
+    fn incoming_inventory_rejects_orphaned_empty_and_unsupported_shader_members() {
+        let inventory = |names: &[&str], bytes: &[u8]| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            for name in names {
+                zip.start_file(format!("shader-replace/{name}"), SimpleFileOptions::default()).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            shader_inventory(zip.finish().unwrap())
+        };
+        let shader = "191ecaed66eea3b1.compute.dxil";
+        let sidecar = "191ecaed66eea3b1.compute.views";
+        let od = crate::pcsetup::SHADOW_OD;
+        assert!(inventory(&[], b"").is_err());
+        assert!(inventory(&[shader], b"").is_err());
+        assert!(inventory(&[sidecar], b"view").is_err());
+        assert!(inventory(&[od], b"guard").is_err());
+        assert!(inventory(&[shader, "191ecaed66eea3b1.compute.new"], b"data").is_err());
+        let future = "191ecaed66eea3b1.compute.samplers";
+        assert!(inventory(&[future], b"data").is_err());
+        assert!(inventory(&[shader, "191ecaed66eea3b1.pixel.meta"], b"data").is_err());
+        assert_eq!(inventory(&[shader, future], b"data").unwrap().len(), 2);
+        assert_eq!(inventory(&[od, sidecar, shader], b"data").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn future_sidecars_keep_the_strict_audit_and_reject_unsafe_names() {
+        assert!(!crate::pcsetup::release_shader_name("0123456789abcdef.compute.meta"));
+        for ext in [
+            "bak", "tmp", "old", "new", "exe", "dll", "bat", "cmd", "lnk", "vbs", "scr",
+            "com", "msi", "pif", "reg", "sh", "py", "js", "ps1", "hlsl", "dxil.bak",
+            "a", "abcdefghijklm", "meta2", "Meta", "meta ", "meta::$DATA", "méta",
+        ] {
+            let path = format!("shader-replace/0123456789abcdef.compute.{ext}");
+            assert!(allowed_release_entry(&path).is_none(), "{path}");
+        }
+        for name in [
+            "0123456789ABCDEF.compute.meta", "0123456789abcdef.unknown.meta",
+            "custom.compute.meta", "../0123456789abcdef.compute.meta",
+            "nvidia-od/0123456789abcdef.compute.meta",
+        ] {
+            assert!(allowed_release_entry(&format!("shader-replace/{name}")).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn future_sidecars_install_roll_back_and_retire_with_the_incoming_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let current = root.join("vodka-launcher.exe");
+        fs::write(&current, b"launcher").unwrap();
+        let shader = "shader-replace/0123456789abcdef.compute.dxil";
+        let sidecar = "shader-replace/0123456789abcdef.compute.meta";
+        let apply = |include: bool, fail: bool| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            for name in ["vodka-launcher.exe", "vodka.exe", shader]
+                .into_iter()
+                .chain(include.then_some(sidecar))
+            {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(name.as_bytes()).unwrap();
+            }
+            let file = zip.finish().unwrap();
+            let inventory = shader_inventory(file.try_clone().unwrap()).unwrap();
+            let package = install::unpack(file, None).unwrap();
+            install::apply(package, root, Some(&current), |_| {
+                restart_with_clean_pack(root, &inventory, || {
+                    assert_eq!(root.join(sidecar).exists(), include);
+                    ensure!(!fail, "restart failed");
+                    Ok(())
+                })
+            })
+        };
+        assert!(apply(true, true).unwrap_err().to_string().contains("restart failed"));
+        assert!(!root.join(sidecar).exists());
+        apply(true, false).unwrap();
+        assert_eq!(fs::read(root.join(sidecar)).unwrap(), sidecar.as_bytes());
+        fs::remove_file(append_suffix(&current, ".old")).unwrap();
+        assert!(apply(false, true).unwrap_err().to_string().contains("restart failed"));
+        assert_eq!(fs::read(root.join(sidecar)).unwrap(), sidecar.as_bytes());
+        apply(false, false).unwrap();
+        assert!(!root.join(sidecar).exists());
+        assert!(root.join(shader).is_file());
+    }
+
+    #[test]
+    fn restart_failure_restores_mixed_pack_then_retry_quarantines_only_stale_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("shader-replace");
+        fs::create_dir_all(dir.join("nvidia-od")).unwrap();
+        let stale = [
+            "0123456789abcdef.pixel.dxil",
+            "0123456789abcdef.pixel.views",
+            "2dc364df5d3278b8.compute.srvs",
+            crate::pcsetup::SHADOW_OD,
+            ".shader-pack-version",
+        ];
+        let current = root.join("vodka-launcher.exe");
+        let new = "2dc364df5d3278b8.compute.dxil";
+        for name in stale.into_iter().chain([new, "custom.dxil", "notes.txt"]) {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        fs::write(&current, b"original launcher").unwrap();
+        fs::write(root.join("vodka.exe"), b"original core").unwrap();
+        let attempt = |fail: bool| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            for name in ["vodka-launcher.exe", "vodka.exe", &format!("shader-replace/{new}")] {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"new").unwrap();
+            }
+            let file = zip.finish().unwrap();
+            let inventory = shader_inventory(file.try_clone().unwrap()).unwrap();
+            let package = install::unpack(file, None).unwrap();
+            install::apply(package, root, Some(&current), |_| {
+                restart_with_clean_pack(root, &inventory, || {
+                    assert_eq!(fs::read(dir.join(new))?, b"new");
+                    assert!(stale.iter().all(|name| !dir.join(name).exists()));
+                    ensure!(!fail, "restart failed");
+                    Ok(())
+                })
+            })
+        };
+        assert!(attempt(true).unwrap_err().to_string().contains("restart failed"));
+        for name in stale.into_iter().chain([new]) {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        }
+        assert_eq!(fs::read(root.join("vodka.exe")).unwrap(), b"original core");
+        attempt(false).unwrap();
+        assert!(stale.iter().all(|name| !dir.join(name).exists()));
+        for name in ["custom.dxil", "notes.txt"] {
+            assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
+        }
+        let backup = fs::read_dir(root).unwrap().flatten().find(|e| {
+            e.file_name().to_string_lossy().starts_with("vodka-previous-shaders-")
+        }).unwrap();
+        assert_eq!(fs::read(backup.path().join(stale[0])).unwrap(), stale[0].as_bytes());
+    }
+
+    #[test]
+    fn promoted_sidecars_install_restore_on_failure_and_retire_on_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stem = "shader-replace/2dc364df5d3278b8.compute";
+        let sidecars = ["cbvs", "srvs", "tsrvs", "tuavs"].map(|ext| format!("{stem}.{ext}"));
+        let package = |promoted: bool| {
+            let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+            let mut add = |name: &str| {
+                zip.start_file(name, SimpleFileOptions::default()).unwrap();
+                zip.write_all(name.as_bytes()).unwrap();
+            };
+            add("vodka.exe");
+            add("vodka-launcher.exe");
+            add(&format!("{stem}.dxil"));
+            if promoted {
+                for name in &sidecars {
+                    assert!(allowed_release_entry(name).is_some());
+                    assert!(allowed_release_entry(&format!("{name}.bak")).is_none());
+                    add(name);
+                }
+            }
+            install::unpack(zip.finish().unwrap(), None).unwrap()
+        };
+        install::apply(package(true), root, None, |_| Ok(())).unwrap();
+        for name in &sidecars {
+            assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
+        }
+        let current = root.join("vodka-launcher.exe");
+        fs::write(&current, b"running launcher").unwrap();
+        let failed = install::apply(package(false), root, Some(&current), |_| {
+            assert!(sidecars.iter().all(|name| !root.join(name).exists()));
+            anyhow::bail!("restart failed")
+        });
+        assert!(failed.unwrap_err().to_string().contains("restart failed"));
+        for name in &sidecars {
+            assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
+        }
+        install::apply(package(false), root, None, |_| Ok(())).unwrap();
+        assert!(sidecars.iter().all(|name| !root.join(name).exists()));
+        assert!(root.join(format!("{stem}.dxil")).is_file());
+    }
+
+    #[test]
     fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
         let shaders = dir.path().join("shader-replace");
@@ -1282,6 +1594,10 @@ mod tests {
         assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
         assert!(allowed_update_url(
             "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
+        ));
+        // The mirror redirects asset downloads to its file host.
+        assert!(allowed_update_url(
+            "https://lucia.st/git/skuza/vodka/v0.7.3/14258/SHA256SUMS.txt"
         ));
         assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
         assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
