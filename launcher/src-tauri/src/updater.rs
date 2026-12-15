@@ -53,7 +53,25 @@ impl Source {
         }
     }
 }
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+/// Release asset filename for the current platform.
+fn release_asset() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", _) => "vodka-win64.zip",
+        ("linux", "x86_64") => "vodka-linux-x86_64.tar.gz",
+        ("linux", "aarch64") => "vodka-linux-aarch64.tar.gz",
+        ("linux", arch) => unimplemented!("unsupported Linux arch: {arch}"),
+        ("macos", arch) => unimplemented!("macOS arch {arch} not yet published"),
+        (os, _) => unimplemented!("unsupported OS: {os}"),
+    }
+}
+
+/// Launcher binary filename for the current platform.
+pub(crate) fn launcher_name() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "vodka-launcher.exe",
+        _ => "vodka-launcher",
+    }
+}
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -317,10 +335,11 @@ fn download_verified_zip(
     info: &UpdateInfo,
     dir: &Path,
 ) -> Result<NamedTempFile> {
+    let asset = release_asset();
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .with_context(|| format!("Release is missing {asset}"))?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -352,8 +371,8 @@ fn download_verified_zip(
         sums_resp.status()
     );
     let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
+    let expected_hash = parse_checksum(&sums_text, asset)
+        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {asset}"))?;
 
     emit_progress(
         app,
@@ -365,7 +384,7 @@ fn download_verified_zip(
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading vodka-win64.zip")?;
+        .with_context(|| format!("Downloading {asset}"))?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -426,7 +445,7 @@ fn download_verified_zip(
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(&expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
+        "SHA-256 mismatch for {asset}: expected {expected_hash}, got {actual_hash}"
     );
 
     Ok(temp)
@@ -453,8 +472,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "vodka-launcher" | "LICENSE"
+            | "README.md" | "CHANGELOG.md",
             None,
         ) => Some(clean),
         ("linux", Some(file))
@@ -565,11 +584,17 @@ impl UpdateTarget<'_> {
             self.root()? == original_root,
             "Could not determine VODKA install directory"
         );
-        install::apply(package, original_root, Some(self.current), |_| {
-            // The journal replaces this exact executable too. Relaunch it so
-            // portable paths and renamed launchers retain their .old cleanup.
-            // Only its bootstrap may migrate legacy settings.
-            launch(self.current)
+        // The bundle runs the launcher next to vodka.exe, linux/ and
+        // shader-replace/. A launcher that already sits in the root is
+        // relaunched so its own .old cleanup runs; a dev build or portable
+        // copy from elsewhere hands off to the canonical copy in the root.
+        let relaunch_current = self
+            .current
+            .parent()
+            .and_then(|dir| dir.canonicalize().ok())
+            == Some(original_root.to_path_buf());
+        install::apply(package, original_root, Some(self.current), move |target| {
+            launch(if relaunch_current { self.current } else { target })
         })?;
         Ok(())
     }
@@ -629,7 +654,55 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         0,
         None,
     );
+
+    // Detailed logging for Update & Restart debug
+    eprintln!("[UPDATE-RESTART] === Starting install_and_restart ===");
+    eprintln!("[UPDATE-RESTART] current_exe = {}", current_exe.display());
+    eprintln!("[UPDATE-RESTART] install_dir = {}", install_dir.display());
+    eprintln!("[UPDATE-RESTART] selected = {}", core_exe.display());
+    eprintln!("[UPDATE-RESTART] base = {}", base.display());
+    eprintln!("[UPDATE-RESTART] package.launcher = {:?}", package.launcher.as_ref().map(|b| b.len()));
+
+    // Capture environment before apply
+    let env_before: Vec<String> = std::env::vars_os()
+        .map(|(k, v)| {
+            let k = k.to_string_lossy().into_owned();
+            let v = v.to_string_lossy().into_owned();
+            format!("{}={}", k, v)
+        })
+        .collect();
+    eprintln!("[UPDATE-RESTART] env count = {}", env_before.len());
+    for key in &["WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_RUNTIME_DIR", "GDK_BACKEND", "PATH"] {
+        if let Some(entry) = env_before.iter().find(|e| e.starts_with(&format!("{}=", key))) {
+            eprintln!("[UPDATE-RESTART] env[{}] = {}", key, entry);
+        } else {
+            eprintln!("[UPDATE-RESTART] env[{}] = UNSET", key);
+        }
+    }
+
     target.apply(&install_dir, package, |exe| {
+        eprintln!("[UPDATE-RESTART] === Inside apply closure ===");
+        eprintln!("[UPDATE-RESTART] spawned exe = {}", exe.display());
+        eprintln!("[UPDATE-RESTART] exe.is_file() = {}", exe.is_file());
+
+        // Capture environment at spawn time
+        let env_spawn: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| {
+                let k = k.to_string_lossy().into_owned();
+                let v = v.to_string_lossy().into_owned();
+                (k, v)
+            })
+            .collect();
+
+        let keys = ["WAYLAND_DISPLAY", "DISPLAY", "XDG_SESSION_TYPE", "XDG_SESSION_DESKTOP", "XDG_RUNTIME_DIR", "GDK_BACKEND"];
+        for key in &keys {
+            if let Some((k, v)) = env_spawn.iter().find(|(k, _)| **k == **key) {
+                eprintln!("[UPDATE-RESTART] spawn env[{}] = {}", k, v);
+            } else {
+                eprintln!("[UPDATE-RESTART] spawn env[{}] = UNSET", key);
+            }
+        }
+
         emit_progress(
             app,
             "restarting",
@@ -637,9 +710,23 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
             0,
             None,
         );
-        process::command(exe)
+
+        eprintln!("[UPDATE-RESTART] calling process::command(exe).spawn()...");
+        install::ensure_execute(exe).context("Fixing execute permission before spawn")?;
+        let mut cmd = process::command(exe);
+        eprintln!("[UPDATE-RESTART] command path = {}", cmd.get_program().display());
+        let result = cmd
             .spawn()
-            .with_context(|| format!("Relaunching {}", exe.display()))?;
+            .with_context(|| {
+                let path = exe.display().to_string();
+                format!("Relaunching {} (path.is_file={})", path, exe.is_file())
+            });
+
+        match &result {
+            Ok(_) => eprintln!("[UPDATE-RESTART] spawn SUCCESS"),
+            Err(e) => eprintln!("[UPDATE-RESTART] spawn FAILED: {}", e),
+        }
+        result?;
         Ok(())
     })?;
     drop(transaction);
@@ -652,7 +739,7 @@ mod tests {
     #[test]
     fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
         let folder = tempfile::tempdir().unwrap();
-        let old = folder.path().join("vodka-launcher.exe.old");
+        let old = folder.path().join(format!("{}.old", launcher_name()));
         let runner = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
         for data in [b"manual backup".as_slice(), runner.as_slice()] {
             fs::write(&old, data).unwrap();
@@ -660,6 +747,18 @@ mod tests {
             assert_eq!(fs::read(&old).unwrap(), data);
         }
         fs::write(&old, [runner.as_slice(), b"launcher-config.json"].concat()).unwrap();
+        cleanup_backup(&old);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn cleanup_accepts_elf_backups_with_a_parseable_build_id() {
+        // ELF magic, not MZ: a self-update backup of a non-PE launcher must
+        // be recognized by its build ID, not its executable format.
+        let folder = tempfile::tempdir().unwrap();
+        let old = folder.path().join(format!("{}.old", launcher_name()));
+        let elf = b"\x7fELF\x02\x01\x01\x00VODKA-BUILD-ID:123456789abc-20261212000000;launcher-config.json";
+        fs::write(&old, elf).unwrap();
         cleanup_backup(&old);
         assert!(!old.exists());
     }
@@ -722,7 +821,8 @@ mod tests {
 
     fn update_package() -> install::Package {
         let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        for name in ["vodka.exe", "vodka-launcher.exe"] {
+        let launcher = launcher_name();
+        for name in ["vodka.exe", launcher] {
             zip.start_file(name, SimpleFileOptions::default()).unwrap();
             zip.write_all(b"replacement").unwrap();
         }
@@ -773,7 +873,7 @@ mod tests {
         fs::create_dir(&runner).unwrap();
         assert!(target.root().is_err());
         assert_eq!(fs::read(&current).unwrap(), b"launcher");
-        assert!(!base.join("vodka-launcher.exe").exists());
+        assert!(!base.join(launcher_name()).exists());
     }
 
     #[test]
@@ -795,7 +895,7 @@ mod tests {
                 Ok(())
             }).unwrap();
             assert_eq!(fs::read(base.join("vodka.exe")).unwrap(), b"replacement");
-            assert_eq!(fs::read(base.join("vodka-launcher.exe")).unwrap(), b"replacement");
+            assert_eq!(fs::read(base.join(launcher_name())).unwrap(), b"replacement");
             assert!(!base.join("launcher-config.json").exists());
         }
     }
@@ -809,7 +909,7 @@ mod tests {
             let config = base.join("launcher-config.json");
             let runner = base.join("separate/larp.exe");
             let core = runner.with_file_name("vodka.exe");
-            let launcher = runner.with_file_name("vodka-launcher.exe");
+            let launcher = runner.with_file_name(launcher_name());
             fs::create_dir(base.join("separate")).unwrap();
             fs::write(&runner, b"legacy").unwrap();
             fs::write(&current, b"portable").unwrap();
@@ -831,7 +931,9 @@ mod tests {
             let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
             let root = target.root().unwrap();
             let restart = |exe: &Path| {
-                assert_eq!(exe, current);
+                // The portable copy lives outside the install root, so the
+                // restart hands off to the canonical copy in the root.
+                assert_eq!(exe, &launcher);
                 assert_eq!(fs::read(exe).unwrap(), b"replacement");
                 assert_eq!(fs::read(&core).unwrap(), b"replacement");
                 unchanged();
@@ -846,7 +948,7 @@ mod tests {
             assert_eq!(fs::read(&launcher).unwrap(), b"old launcher");
             assert!(!append_suffix(&current, ".old").exists());
             target.apply(&root, update_package(), |exe| {
-                assert_eq!(exe, current);
+                assert_eq!(exe, &launcher);
                 Ok(())
             }).unwrap();
             unchanged();
@@ -918,11 +1020,12 @@ mod tests {
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
-        assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
-        assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        let asset = release_asset();
+        let text = format!("# release sums\n{hash}  {asset}\n");
+        assert_eq!(parse_checksum(&text, asset).as_deref(), Some(hash));
+        let star = format!("{} *dist/{asset}\n", hash.to_uppercase());
+        assert_eq!(parse_checksum(&star, asset).as_deref(), Some(hash));
+        assert_eq!(parse_checksum("badhash  vodka-win64.zip", asset), None);
     }
 
     #[test]
@@ -944,7 +1047,7 @@ mod tests {
             writer.start_file("README.md", options).unwrap();
             writer.write_all(b"update").unwrap();
             if let Some(bytes) = launcher {
-                writer.start_file("vodka-launcher.exe", options).unwrap();
+                writer.start_file(launcher_name(), options).unwrap();
                 writer.write_all(bytes.as_bytes()).unwrap();
             }
             if let Some(bytes) = core {
@@ -967,7 +1070,7 @@ mod tests {
             SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for name in [
             "vodka.exe",
-            "vodka-launcher.exe",
+            launcher_name(),
             "scripts/get-runtimes.ps1",
         ] {
             writer.start_file(name, options).unwrap();
@@ -1017,7 +1120,7 @@ mod tests {
             let opts = SimpleFileOptions::default();
             zw.start_file("vodka.exe", opts).unwrap();
             zw.write_all(b"NEW-VODKA-CORE").unwrap();
-            zw.start_file("vodka-launcher.exe", opts).unwrap();
+            zw.start_file(launcher_name(), opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -1048,6 +1151,124 @@ mod tests {
         }
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
+    }
+
+    /// Build a Linux-style release tarball: every entry under `vodka/`,
+    /// including user-data and traversal entries that must be ignored.
+    fn tarball_release(dir: &Path) -> std::path::PathBuf {
+        let path = dir.join("release.tar.gz");
+        let file = File::create(&path).unwrap();
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        let launcher_entry = format!("vodka/{}", launcher_name());
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("vodka/vodka.exe", b"NEW-VODKA-CORE"),
+            (&launcher_entry, b"NEW-LAUNCHER"),
+            ("vodka/README.md", b"update"),
+            ("vodka/shader-replace/0123456789abcdef.pixel.dxil", b"SHADER"),
+            // Disallowed entries (user data) must be ignored.
+            ("vodka/data/settings.ini", b"OVERWRITE"),
+        ];
+        for (name, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, name, std::io::Cursor::new(data))
+                .unwrap();
+        }
+        let encoder = tar.into_inner().unwrap();
+        encoder.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn tarball_extraction_updates_release_files_and_preserves_user_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let shaders = dir.path().join("shader-replace");
+        fs::create_dir(&shaders).unwrap();
+        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
+        let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
+        for name in retired.into_iter().chain(custom) {
+            fs::write(shaders.join(name), b"old").unwrap();
+        }
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let save_file = data_dir.join("settings.ini");
+        fs::write(&save_file, b"heat_haze=off\n").unwrap();
+
+        let release = tarball_release(dir.path());
+        let (launcher, installed_vodka) =
+            apply_archive(File::open(&release).unwrap(), dir.path()).unwrap();
+        assert!(installed_vodka);
+        assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
+        assert_eq!(fs::read(dir.path().join("vodka.exe")).unwrap(), b"NEW-VODKA-CORE");
+        assert_eq!(
+            fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
+            b"SHADER"
+        );
+        // No running launcher was passed (current = None), so the launcher
+        // binary is returned to the caller rather than written to disk.
+        assert!(!dir.path().join(launcher_name()).exists());
+        // User data untouched!
+        for name in custom {
+            assert_eq!(fs::read(shaders.join(name)).unwrap(), b"old", "{name}");
+        }
+        for name in retired {
+            assert!(!shaders.join(name).exists(), "{name}");
+        }
+        assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
+    }
+
+    /// Network: `cargo test -- --ignored real_release_tarball_installs_everything`.
+    /// Runs the actual `vodka-linux-x86_64.tar.gz` (VODKA_TEST_TARBALL,
+    /// default /tmp/vodka-linux.tar.gz) through unpack + apply and asserts
+    /// nothing the allowlist accepts is dropped from the install.
+    #[test]
+    #[ignore]
+    fn real_release_tarball_installs_everything() {
+        let src = std::env::var("VODKA_TEST_TARBALL")
+            .unwrap_or_else(|_| "/tmp/vodka-linux.tar.gz".into());
+        let src = Path::new(&src);
+        if !src.is_file() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (launcher, installed_vodka) =
+            apply_archive(File::open(src).unwrap(), dir.path()).unwrap();
+        assert!(installed_vodka);
+        assert!(launcher.is_some(), "release tarball must carry the launcher");
+
+        // Walk the archive again: every allowlisted entry must be installed.
+        let gz = flate2::read::GzDecoder::new(File::open(src).unwrap());
+        let mut archive = tar::Archive::new(gz);
+        let mut installed = 0u32;
+        let mut siblings = 0u32;
+        let mut entries = archive.entries().unwrap();
+        while let Some(entry) = entries.next().map(|e| e.unwrap()) {
+            if !entry.header().entry_type().is_file() {
+                continue;
+            }
+            let path_ref = entry.path().unwrap();
+            let p = path_ref.to_string_lossy().to_string();
+            let rel = p.strip_prefix("vodka/").unwrap_or(&p);
+            if rel == launcher_name() || allowed_release_entry(rel).is_none() {
+                continue;
+            }
+            if rel.starts_with("shader-replace/")
+                && ["cbvs", "srvs", "tsrvs", "tuavs"].iter().any(|e| rel.ends_with(e))
+            {
+                siblings += 1;
+            }
+            let target = dir.path().join(rel);
+            assert!(target.is_file(), "not installed: {rel}");
+            installed += 1;
+        }
+        assert!(installed > 100, "real release should install many files, got {installed}");
+        assert!(
+            siblings >= 16,
+            "descriptor-set siblings were dropped from the release: {siblings}"
+        );
     }
 
     #[test]
