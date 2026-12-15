@@ -860,8 +860,8 @@ fn trace_us() -> u64 {
 /// `Pool::Bind` / allocator VRAM.
 const BACKS_MOST: usize = 48;
 
-/// Lists of ours no recording uses, split by host command list type:
-/// `[0]` direct, `[1]` compute (`kind == 2`).
+/// Idle lists are pooled by host command list type, direct in `[0]`
+/// and compute in `[1]`.
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
@@ -1290,11 +1290,10 @@ impl Drop for Recording {
 }
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// [`retire_back`] picks a pool by the list's host type on return.
+/// [`compute_for`] selects the matching pool for this queue.
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
-    // retire_back indexes by the actual host type and excludes hostless lists.
     let kept = held(&BACKS[usize::from(compute)]).pop();
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
