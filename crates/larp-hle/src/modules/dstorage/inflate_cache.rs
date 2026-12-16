@@ -164,8 +164,23 @@ fn budget() -> usize {
     })
 }
 
+static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+
+/// Give back disposable decoded blocks under resource pressure. In-flight
+/// copies own their Arcs. Drop each shard outside its lock, before the next.
+#[cold]
+pub(super) fn release_decoded() {
+    if let Some(shards) = CACHE.get() {
+        for shard in shards {
+            let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let old = std::mem::take(&mut *guard);
+            drop(guard);
+            drop(old);
+        }
+    }
+}
+
 fn shards() -> &'static [Mutex<Shard>; SHARDS] {
-    static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
     CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
 }
 
@@ -745,6 +760,54 @@ pub(super) mod tests {
         cache.insert(key(4), Arc::new(vec![8; 8]), 24);
         assert_eq!(cache.order, [key(3), key(2), key(4)]);
         assert_eq!(cache.used, 24);
+    }
+
+    #[test]
+    fn pressure_releases_cache_ownership_but_keeps_active_copies() {
+        // Clearing the process-wide cache must not race the cache hit tests.
+        const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let file = Generation::new();
+        let block = key(file.id);
+        let other = Key { size: 7, ..block };
+        let bucket = shard(&block);
+        file.remember(shard_index(&block));
+        let mut cache = bucket.lock().unwrap();
+        cache.insert(block, Arc::new(vec![7; 8]), 16);
+        cache.insert(other, Arc::new(vec![9; 7]), 16);
+        let active = cache.get(&block).unwrap();
+        let idle = Arc::downgrade(&cache.get(&other).unwrap());
+        drop(cache);
+
+        release_decoded();
+        assert!(idle.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[7; 8]);
+        let mut cache = bucket.lock().unwrap();
+        assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
+
+        // A retry can refill the same shard before the file closes.
+        cache.insert(block, Arc::new(vec![3; 8]), 8);
+        assert_eq!(cache.get(&block).unwrap().as_slice(), &[3; 8]);
+        drop(cache);
+        drop(file);
+        let cache = bucket.lock().unwrap();
+        assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
+        assert_eq!(active.as_slice(), &[7; 8]);
     }
 
     #[test]
