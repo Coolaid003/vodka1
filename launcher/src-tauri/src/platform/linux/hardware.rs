@@ -87,7 +87,15 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> usize {
         ));
     }
     let count = cards.len();
-    if let [(_, _, vendor, vram)] = cards.as_slice() {
+    // With several cards, report the NVIDIA one: nvidia-smi names it and the
+    // game renders into it. A lone card reports itself; several cards with no
+    // NVIDIA one leave the vendor unknown as before.
+    let primary = if cards.len() == 1 {
+        cards.first()
+    } else {
+        cards.iter().find(|card| card.2 == Some(0x10de))
+    };
+    if let Some((_, _, vendor, vram)) = primary {
         hardware.vendor_id = *vendor;
         hardware.vram_bytes = *vram;
     }
@@ -217,4 +225,63 @@ fn vram_is_correlated_by_pci_address() {
     );
     assert_eq!(h.vram_bytes, Some(4096 * 1024 * 1024));
     assert!(h.gpu.unwrap().contains("Card"));
+}
+
+#[test]
+fn dual_card_machines_report_the_nvidia_adapter() {
+    let t = tempfile::tempdir().unwrap();
+    for (name, pci, slot) in [
+        ("card0", "1002:13C0", "0000:0d:00.0"),
+        ("card1", "10DE:2C05", "0000:02:00.0"),
+    ] {
+        let d = t.path().join("sys/class/drm").join(name).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(
+            d.join("uevent"),
+            format!("DRIVER=test\nPCI_ID={pci}\nPCI_SLOT_NAME={slot}\n"),
+        )
+        .unwrap();
+    }
+    let mut h = Hardware {
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: 1,
+        os: String::new(),
+        driver: None,
+    };
+    assert_eq!(
+        describe(
+            &mut h,
+            t.path(),
+            "00000000:02:00.0, NVIDIA GeForce RTX 5070 Ti, 16384\n"
+        ),
+        2
+    );
+    assert_eq!(h.vendor_id, Some(0x10de));
+    assert_eq!(h.vram_bytes, Some(16384 * 1024 * 1024));
+    let gpu = h.gpu.unwrap();
+    assert!(gpu.contains("RTX 5070 Ti"), "{gpu}");
+    assert!(gpu.contains("card0 PCI 1002:13C0"), "{gpu}");
+}
+
+#[test]
+fn dual_cards_without_nvidia_keep_the_vendor_unknown() {
+    let t = tempfile::tempdir().unwrap();
+    for name in ["card0", "card1"] {
+        let d = t.path().join("sys/class/drm").join(name).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), "PCI_ID=1002:13C0\n").unwrap();
+    }
+    let mut h = Hardware {
+        gpu: None,
+        vendor_id: None,
+        vram_bytes: None,
+        logical_cores: 1,
+        os: String::new(),
+        driver: None,
+    };
+    assert_eq!(describe(&mut h, t.path(), ""), 2);
+    assert_eq!(h.vendor_id, None);
+    assert_eq!(h.vram_bytes, None);
 }

@@ -178,5 +178,35 @@ if ((print_env)); then
     exit 0
 fi
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
+# Launch record: which binary ran, under which environment, with which
+# command, and what the child printed and returned. Appended to the game
+# cache so launcher and manual runs both leave evidence; the Proton chain
+# can swallow the guest's stderr, so the record must be written by the host
+# shell before the child starts.
+debug_log=$cache/vodka-run.log
+if [[ -f $debug_log ]] && (( $(wc -c < "$debug_log") > 1048576 )); then
+    mv -f -- "$debug_log" "$debug_log.1"
+fi
+{
+    printf '=== VODKA run record %s mode=%s runner=%s pid=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$runner" "$$"
+    printf 'game_dir=%s\n' "${game_dir:-}"
+    printf 'bin=%s\nshaders=%s\ndata=%s\ncache=%s\nWINEPREFIX=%s\n' "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX"
+    [[ $runner == proton ]] && printf 'PROTONPATH=%s\n' "${PROTONPATH:-}"
+    if [[ -n $game ]]; then
+        h=$(sha256sum -- "$game" | cut -d' ' -f1) || h=unreadable
+        printf 'game exe sha256: %s\n' "$h"
+    fi
+    printf 'cmd: '
+    printf '%q ' "${cmd[@]}"
+    printf '\n--- env ---\n'
+    env | sort
+    printf -- '--- end env ---\n'
+} >> "$debug_log" 2>&1 || true
 cd -- "$data"
-exec "${cmd[@]}"
+child_log=$cache/vodka-child.log
+printf '\n=== child output %s (pid %s) ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" >> "$child_log" 2>/dev/null || true
+set +e
+"${cmd[@]}" 2>&1 | tee -a "$child_log"
+rc=${PIPESTATUS[0]}
+printf 'child exited rc=%s at %s\n\n' "$rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$debug_log" 2>&1 || true
+exit "$rc"

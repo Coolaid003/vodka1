@@ -586,7 +586,10 @@ pub(super) fn apply(
             eprintln!("[APPLY]   target.is_file() = {}", target.is_file());
             eprintln!("[APPLY]   target.canonicalize() = {:?}", target.canonicalize());
             if let Ok(metadata) = target.metadata() {
+                #[cfg(unix)]
                 let mode = metadata.permissions().mode() & 0o777;
+                #[cfg(windows)]
+                let mode = 0u32;
                 eprintln!("[APPLY]   target.permissions() = {:o}, len = {}", mode, metadata.len());
                 // Ensure execute permission on the target binary. Temp files
                 // created during staging use 0o600 which lacks the execute bit;
@@ -622,15 +625,24 @@ pub(super) fn apply(
 /// Returns `true` if the mode was fixed (execute bits were missing and were
 /// added), `false` if the file already had execute permission.
 pub fn ensure_execute(target: &Path) -> Result<bool> {
-    let metadata = target.metadata()?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o111 != 0 {
-        return Ok(false);
+    #[cfg(unix)]
+    {
+        let metadata = target.metadata()?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o111 != 0 {
+            return Ok(false);
+        }
+        let mut perms = metadata.permissions().clone();
+        perms.set_mode(mode | 0o111);
+        fs::set_permissions(target, perms)?;
+        Ok(true)
     }
-    let mut perms = metadata.permissions().clone();
-    perms.set_mode(mode | 0o111);
-    fs::set_permissions(target, perms)?;
-    Ok(true)
+    #[cfg(windows)]
+    {
+        // PE files carry no mode bits; a .exe is always executable.
+        let _ = target.metadata()?;
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
