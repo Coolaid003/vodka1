@@ -25,8 +25,7 @@ const BEFORE: usize = 6;
 const AFTER: usize = 31;
 const WINDOW: usize = BLOCK + BEFORE + AFTER;
 
-fn reset(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
-    buf.clear();
+fn reserve(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
     if size <= buf.capacity() {
         return Ok(());
     }
@@ -39,6 +38,39 @@ fn reset(buf: &mut Vec<u8>, size: usize) -> io::Result<()> {
     }
     buf.try_reserve_exact(size)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
+// The caller reserves the whole window before retaining any overlap.
+// Reuse initialized bytes so each read can ask for the entire remainder
+// without zeroing another MiB or restarting read_to_end at a small size.
+fn read_window<'a>(
+    input: &mut impl Read,
+    buf: &'a mut Vec<u8>,
+    mut filled: usize,
+    size: usize,
+) -> io::Result<&'a [u8]> {
+    debug_assert!(filled <= buf.len() && filled <= size && size <= buf.capacity());
+    if size > WINDOW {
+        // A nested container may span most of the file. Avoid
+        // initializing the whole range before the read succeeds.
+        debug_assert_eq!(filled, 0);
+        buf.clear();
+        input.take(size as u64).read_to_end(buf)?;
+        return Ok(buf);
+    }
+    if buf.len() < size {
+        buf.resize(size, 0);
+    }
+    while filled < size {
+        match input.read(&mut buf[filled..size]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    // The unused tail can still contain valid shaders from an earlier read.
+    Ok(&buf[..filled])
 }
 
 // Nearby candidates share a read. Never split an overlapping pair:
@@ -103,34 +135,30 @@ fn scan(
     buf: &mut Vec<u8>,
     mut emit: impl FnMut(Cow<'_, [u8]>) -> bool,
 ) -> io::Result<()> {
-    reset(buf, len.min(WINDOW))?;
+    reserve(buf, len.min(WINDOW))?;
     if len <= BLOCK {
-        input.by_ref().take(len as u64).read_to_end(buf)?;
-        if sgd5::is_sgd5(buf) && !visit_slice(buf, true, &mut emit) {
+        let data = read_window(input, buf, 0, len)?;
+        if sgd5::is_sgd5(data) && !visit_slice(data, true, &mut emit) {
             return Ok(());
         }
-        visit_slice(buf, false, &mut emit);
+        visit_slice(data, false, &mut emit);
         return Ok(());
     }
 
     let mut raw = Vec::new();
     let mut packed = Vec::new();
     let mut archive = false;
-    let mut previous = 0;
+    let mut kept = 0;
     let mut start = 0usize;
     while start < len {
         let left = start.saturating_sub(BEFORE);
         let right = (start + BLOCK + AFTER).min(len);
-        buf.drain(..left - previous);
-        previous = left;
-        // A file can shrink between metadata and either read. Only inspect
-        // the bytes we received, including any complete records before EOF.
-        let need = right - left - buf.len();
-        if input.by_ref().take(need as u64).read_to_end(buf)? < need {
-            len = left + buf.len();
+        let data = read_window(input, buf, kept, right - left)?;
+        // A file can shrink between metadata and either read.
+        if data.len() < right - left {
+            len = left + data.len();
         }
         let until = (start + BLOCK).min(len);
-        let data = &buf[..];
         archive = archive || sgd5::is_sgd5(data);
         let from = start - left;
         let markers = &data[from..(until - left + 3).min(data.len())];
@@ -158,8 +186,17 @@ fn scan(
             }
         }
         start = until;
+        if start < len {
+            // Carry only the overlap needed by the next window, including
+            // a short tail if we reached EOF in the lookahead.
+            let next = start - BEFORE - left;
+            let end = data.len();
+            kept = end - next;
+            buf.copy_within(next..end, 0);
+        }
     }
 
+    let mut read_to = len;
     for (spans, is_packed) in [(&packed, true), (&raw, false)] {
         if is_packed && !archive {
             continue;
@@ -168,13 +205,17 @@ fn scan(
             if range.start >= len {
                 break;
             }
-            input.seek(SeekFrom::Start(range.start as u64))?;
-            let size = range.end.min(len) - range.start;
-            reset(buf, size)?;
-            if input.by_ref().take(size as u64).read_to_end(buf)? < size {
-                len = range.start + buf.len();
+            if read_to != range.start {
+                input.seek(SeekFrom::Start(range.start as u64))?;
             }
-            if !visit_slice(buf, is_packed, &mut emit) {
+            let size = range.end.min(len) - range.start;
+            reserve(buf, size)?;
+            let data = read_window(input, buf, 0, size)?;
+            read_to = range.start + data.len();
+            if data.len() < size {
+                len = read_to;
+            }
+            if !visit_slice(data, is_packed, &mut emit) {
                 return Ok(());
             }
         }
@@ -334,6 +375,76 @@ mod tests {
     }
 
     #[test]
+    fn full_windows_read_once_and_adjacent_candidates_stay_sequential() -> io::Result<()> {
+        struct Counted {
+            data: Cursor<Vec<u8>>,
+            reads: Vec<usize>,
+            seeks: Vec<SeekFrom>,
+        }
+        impl Read for Counted {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.reads.push(dst.len());
+                self.data.read(dst)
+            }
+        }
+        impl Seek for Counted {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.seeks.push(pos);
+                self.data.seek(pos)
+            }
+        }
+
+        let mut input = Counted {
+            data: Cursor::new(raw(7, BLOCK).repeat(3)),
+            reads: Vec::new(),
+            seeks: Vec::new(),
+        };
+        let mut ids = Vec::new();
+        scan(&mut input, 3 * BLOCK, |s| ids.push(s[4]))?;
+        assert_eq!(ids, [7, 7, 7]);
+        assert_eq!(
+            input.reads,
+            [BLOCK + AFTER, BLOCK, BLOCK - AFTER, BLOCK, BLOCK, BLOCK]
+        );
+        assert_eq!(input.seeks, [SeekFrom::Start(0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_windows_retry_and_short_files_hide_old_bytes() -> io::Result<()> {
+        struct Partial(usize);
+        impl Read for Partial {
+            fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 | 3 => Err(io::ErrorKind::Interrupted.into()),
+                    2 | 4 => {
+                        dst[0] = self.0 as u8;
+                        Ok(1)
+                    }
+                    5 => Ok(0),
+                    _ => Err(io::ErrorKind::PermissionDenied.into()),
+                }
+            }
+        }
+        let mut input = Partial(0);
+        let mut buf = vec![9; 64];
+        let bytes = read_window(&mut input, &mut buf, 2, 32)?;
+        assert_eq!(bytes, [9, 9, 2, 4]);
+        let error = read_window(&mut input, &mut buf, 0, 32).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+
+        let mut longer = Cursor::new([1; 64]);
+        assert_eq!(read_window(&mut longer, &mut buf, 0, 32)?, [1; 32]);
+        assert_eq!(longer.position(), 32);
+
+        let mut stale = raw(1, 32);
+        let mut empty = Cursor::new(Vec::<u8>::new());
+        super::scan(&mut empty, 32, &mut stale, |_| panic!("stale shader"))?;
+        Ok(())
+    }
+
+    #[test]
     fn dense_input_handles_short_reads_without_requesting_the_whole_file() {
         struct ShortReads(Cursor<Vec<u8>>);
         impl Read for ShortReads {
@@ -385,8 +496,8 @@ mod tests {
         let mut buf = vec![1; 4096];
         let storage = buf.as_ptr();
         let capacity = buf.capacity();
-        reset(&mut buf, 32)?;
-        assert!(buf.is_empty());
+        reserve(&mut buf, 32)?;
+        assert_eq!(buf.len(), 4096);
         assert_eq!(buf.capacity(), capacity);
         assert_eq!(buf.as_ptr(), storage);
         Ok(())
@@ -394,7 +505,7 @@ mod tests {
 
     #[test]
     fn failed_buffer_growth_is_reported_as_out_of_memory() {
-        let err = reset(&mut Vec::new(), usize::MAX).unwrap_err();
+        let err = reserve(&mut Vec::new(), usize::MAX).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
     }
 
