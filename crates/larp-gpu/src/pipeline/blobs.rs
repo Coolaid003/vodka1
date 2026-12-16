@@ -514,6 +514,21 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     false
 }
 
+/// A positive index hit already satisfies the warm check. On a miss
+/// keep the normal queue-first lookup, including its second index check:
+/// a writer can publish the blob and remove it from the queue in between.
+pub(super) fn manifest_on_disk(id: &[u8; 16]) -> bool {
+    manifest_lookup(DISK_INDEX.get(), id, on_disk)
+}
+
+fn manifest_lookup(
+    index: Option<&DiskIndex>,
+    id: &[u8; 16],
+    probe: impl FnOnce(&str) -> bool,
+) -> bool {
+    index.is_some_and(|index| index.contains(id)) || probe(&super::manifest::to_hex(id))
+}
+
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
@@ -1400,6 +1415,23 @@ mod tests {
     }
 
     #[test]
+    fn manifest_hits_skip_the_queue_and_misses_still_probe_by_name() {
+        let name = "0123456789abcdeffedcba9876543210";
+        let id = parse_hex(name).unwrap();
+        let index = DiskIndex(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let queued = |key: &str| key == name;
+        assert!(!manifest_lookup(None, &id, |_| false));
+        assert!(manifest_lookup(None, &id, queued));
+        assert!(manifest_lookup(Some(&index), &id, queued));
+        assert!(!manifest_lookup(Some(&index), &id, |_| false));
+
+        index.insert(id);
+        assert!(manifest_lookup(Some(&index), &id, |_| panic!("index hit")));
+        index.remove(&id);
+        assert!(!manifest_lookup(Some(&index), &id, |_| false));
+    }
+
+    #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-scan-{}", std::process::id()));
         std::fs::create_dir(&root)?;
@@ -1467,6 +1499,7 @@ mod tests {
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
+            assert!(manifest_on_disk(&parse_hex(name).unwrap()));
             assert!(valid_payload(name));
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
