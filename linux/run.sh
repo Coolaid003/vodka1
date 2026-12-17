@@ -164,6 +164,12 @@ else
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3d12,d3d12core,dxgi=n"
 fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n"
+# Let the app-directory xinput1_4.dll (VISE proxy) win over Wine's builtin,
+# falling back to the builtin when no proxy is installed.
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}xinput1_4=n,b"
+# In-game pipeline workers (core default is 3 on this CPU).
+# Per-run override wins: LARP_IN_WORLD_PIPELINE_WORKERS=6 bash linux/run.sh ...
+export LARP_IN_WORLD_PIPELINE_WORKERS=${LARP_IN_WORLD_PIPELINE_WORKERS:-4}
 # Pass a Windows path to avoid GE-Proton routing the CLI via a GUI shim
 # which loses stdout and the process exit status.
 cmd=("$command_path" "$(wine_path "$bin/vodka.exe")" "${args[@]}")
