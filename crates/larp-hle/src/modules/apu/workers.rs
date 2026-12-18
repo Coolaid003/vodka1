@@ -141,20 +141,37 @@ where
     use windows_sys::Win32::System::Threading::THREAD_PRIORITY_HIGHEST;
     (0..count)
         .map(|i| {
-            let (tx, rx) = channel();
             let mut run = init(i);
-            std::thread::Builder::new()
-                .name(format!("larp-{name}-{i}"))
-                .spawn(move || {
-                    let _audio = placement::audio_thread(Some(THREAD_PRIORITY_HIGHEST), name, placement::audio_mmcss());
-                    while let Ok(job) = rx.recv() {
-                        run(job);
-                    }
-                })
-                .expect("audio worker thread");
-            Mutex::new(tx)
+            worker_queue(name, i, |rx| {
+                std::thread::Builder::new()
+                    .name(format!("larp-{name}-{i}"))
+                    .spawn(move || {
+                        let _audio = placement::audio_thread(
+                            Some(THREAD_PRIORITY_HIGHEST),
+                            name,
+                            placement::audio_mmcss(),
+                        );
+                        while let Ok(job) = rx.recv() {
+                            run(job);
+                        }
+                    })
+            })
         })
         .collect()
+}
+
+fn worker_queue<J>(
+    name: &str,
+    index: usize,
+    start: impl FnOnce(std::sync::mpsc::Receiver<J>) -> std::io::Result<std::thread::JoinHandle<()>>,
+) -> Mutex<Sender<J>> {
+    let (tx, rx) = channel();
+    if let Err(error) = start(rx) {
+        // Keep the slot: its receiver was dropped, so send returns the job
+        // to the existing inline fallback without remapping other streams.
+        tracing::warn!(name, index, %error, "audio: worker unavailable, processing inline");
+    }
+    Mutex::new(tx)
 }
 
 const INTERVAL: Duration = Duration::from_secs(5);
@@ -343,6 +360,20 @@ mod tests {
             );
             now = end;
         }
+    }
+
+    #[test]
+    fn failed_worker_start_preserves_stream_slots_and_returns_jobs() {
+        let unavailable = worker_queue("test", 0, |_| Err(std::io::Error::other("simulated failure")));
+        let (tx, rx) = channel();
+        let pool = Workers::Plain(vec![unavailable, Mutex::new(tx)]);
+        assert_eq!(pool.send(2, 41), Err(41));
+        assert_eq!(pool.send(3, 42), Ok(()));
+        assert_eq!(rx.try_recv(), Ok(42));
+        let timed = Workers::Timed(vec![worker_queue("test", 0, |_| {
+            Err(std::io::Error::other("simulated failure"))
+        })]);
+        assert_eq!(timed.send(1, 43), Err(43));
     }
 
     #[test]
