@@ -167,9 +167,8 @@ export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n
 # Let the app-directory xinput1_4.dll (VISE proxy) win over Wine's builtin,
 # falling back to the builtin when no proxy is installed.
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}xinput1_4=n,b"
-# In-game pipeline workers (core default is 3 on this CPU).
-# Per-run override wins: LARP_IN_WORLD_PIPELINE_WORKERS=6 bash linux/run.sh ...
-export LARP_IN_WORLD_PIPELINE_WORKERS=${LARP_IN_WORLD_PIPELINE_WORKERS:-4}
+# LARP_IN_WORLD_PIPELINE_WORKERS is not set here: the core default applies,
+# and a per-run export reaches the child through the inherited environment.
 # Pass a Windows path to avoid GE-Proton routing the CLI via a GUI shim
 # which loses stdout and the process exit status.
 cmd=("$command_path" "$(wine_path "$bin/vodka.exe")" "${args[@]}")
@@ -212,7 +211,14 @@ cd -- "$data"
 child_log=$cache/vodka-child.log
 printf '\n=== child output %s (pid %s) ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" >> "$child_log" 2>/dev/null || true
 set +e
-"${cmd[@]}" 2>&1 | tee -a "$child_log"
+# The child's stderr goes to a temp file, then is appended to the log and
+# replayed on the parent's stderr: the launcher's prepare-shaders fallback
+# reads the child's stderr for "unrecognized subcommand" from old cores.
+child_err=$(mktemp) || exit 1
+"${cmd[@]}" 2>"$child_err" | tee -a "$child_log"
 rc=${PIPESTATUS[0]}
+cat "$child_err" >> "$child_log" 2>/dev/null
+cat "$child_err" 1>&2
+rm -f -- "$child_err"
 printf 'child exited rc=%s at %s\n\n' "$rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$debug_log" 2>&1 || true
 exit "$rc"
