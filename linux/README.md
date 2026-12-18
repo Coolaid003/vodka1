@@ -74,6 +74,19 @@ The preview shows the translated path. Check the runtime log for the actual upsc
 
 The graphics driver must expose Shader Model 6.6 and enhanced barriers through vkd3d-proton. Steam Deck and other integrated GPUs are unverified. For a game on removable storage, use its full path under `/run/media/` and confirm the drive is mounted before launching.
 
+## Wrapper environment defaults
+
+`run.sh` exports defaults before launch; a variable already set in your shell wins in every case.
+
+- `VODKA_HOST_HASH` (default `pin`) keeps the pipeline blob directory name stable across runs. `pin` computes the host hash once at device creation and reuses it; set it empty or to `off` for no host subfolder, or to a literal 16-hex-character suffix to force one. Changing it moves the cache directory, so the first run after a change re-warms it.
+- Audio routing to the desktop sink through PipeWire's PulseAudio compatibility layer: `PULSE_SERVER` (default `/run/user/<uid>/pulse/native`), `XDG_RUNTIME_DIR` (default `/run/user/<uid>`), `PIPEWIRE_AUDIO=1`, `AUDIODRIVER=pulse`, `WINEpulse_driver=pipe` and `PULSE_LATENCY_MSEC=60`. Raise `PULSE_LATENCY_MSEC` if you hear crackle.
+- `LARP_FRAME_RATE=60` is a safety cap; set `LARP_FRAME_RATE=0` to uncap.
+- `LARP_SUBMIT_AHEAD=1` enables the FIFO submission worker. `LARP_DEFER_LISTS=auto` defers command list translation to the runtime's threads.
+- The in-world pipeline worker count is not forced by the wrapper. The core default applies, and an exported `LARP_IN_WORLD_PIPELINE_WORKERS` reaches the child unchanged.
+- `WINEDLLOVERRIDES` gains `xinput1_4=n,b`, so an app-directory proxy beside `vodka.exe` wins the loader search while the Wine builtin still loads when no proxy is installed.
+
+Every launch appends a record to the cache directory: `vodka-run.log` holds the mode, runner, command and full environment (rotated to `vodka-run.log.1` past 1 MiB), and `vodka-child.log` holds the child's stdout, stderr and exit code. Review both before sharing.
+
 ## Paths, options and troubleshooting
 
 - If the window does not open, run `./vodka-launcher` from a terminal in your graphical session. The system loader reports missing libraries before the launcher can show a dialog. For a trusted release, `ldd ./vodka-launcher | grep 'not found'` lists missing dependencies. Check GTK 3, WebKitGTK 4.1 and your display session. For problems opening folders, check `/usr/bin/xdg-open`.
