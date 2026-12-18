@@ -1,6 +1,6 @@
 [package]
 name = "larp-launcher"
-version = "0.7.5"
+version = "0.7.7"
 edition = "2024"
 
 [workspace]
@@ -29,7 +29,7 @@ tar = "0.4"
 rustix = { version = "1", features = ["process", "fs"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Wdk_System_SystemServices"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_SystemInformation", "Wdk_System_SystemServices", "Wdk_Graphics_Direct3D"] }
 
 # rustc 1.98.1 (48a229cea) drops functions and rodata literals at
 # opt-level >= 1 for this crate; opt-level = 0 is the known-good build.
