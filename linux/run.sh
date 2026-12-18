@@ -96,6 +96,16 @@ fi
 if ((!print_env)) && [[ -n ${LARP_LOG_FILE:-} ]]; then
     printf 'VODKA log: %s\n' "$LARP_LOG_FILE" >&2
 fi
+# Match the desktop launcher's FSR search order for direct and legacy launches.
+# An explicit override (including an empty value) always wins.
+if [[ ! -v LARP_FSR_PATH ]]; then
+    fsr_loader=amd_fidelityfx_loader_dx12.dll
+    if [[ -f $bin/fsr/$fsr_loader ]]; then
+        export LARP_FSR_PATH="$bin/fsr"
+    elif [[ -n $game_dir && -f $game_dir/bin/fsr/$fsr_loader ]]; then
+        export LARP_FSR_PATH="$game_dir/bin/fsr"
+    fi
+fi
 # Explicit optional runtime folders, bindings and logs use Windows paths
 # inside the CLI. Keep already translated Windows overrides intact.
 extra_paths=()
@@ -154,6 +164,11 @@ else
     export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3d12,d3d12core,dxgi=n"
 fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}d3dcompiler_47=n"
+# Let the app-directory xinput1_4.dll (VISE proxy) win over Wine's builtin,
+# falling back to the builtin when no proxy is installed.
+export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}xinput1_4=n,b"
+# LARP_IN_WORLD_PIPELINE_WORKERS is not set here: the core default applies,
+# and a per-run export reaches the child through the inherited environment.
 # Pass a Windows path to avoid GE-Proton routing the CLI via a GUI shim
 # which loses stdout and the process exit status.
 cmd=("$command_path" "$(wine_path "$bin/vodka.exe")" "${args[@]}")
@@ -168,5 +183,42 @@ if ((print_env)); then
     exit 0
 fi
 mkdir -p -- "$data" "$cache" "$WINEPREFIX"
+# Launch record: which binary ran, under which environment, with which
+# command, and what the child printed and returned. Appended to the game
+# cache so launcher and manual runs both leave evidence; the Proton chain
+# can swallow the guest's stderr, so the record must be written by the host
+# shell before the child starts.
+debug_log=$cache/vodka-run.log
+if [[ -f $debug_log ]] && (( $(wc -c < "$debug_log") > 1048576 )); then
+    mv -f -- "$debug_log" "$debug_log.1"
+fi
+{
+    printf '=== VODKA run record %s mode=%s runner=%s pid=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$mode" "$runner" "$$"
+    printf 'game_dir=%s\n' "${game_dir:-}"
+    printf 'bin=%s\nshaders=%s\ndata=%s\ncache=%s\nWINEPREFIX=%s\n' "$bin" "$shaders" "$data" "$cache" "$WINEPREFIX"
+    [[ $runner == proton ]] && printf 'PROTONPATH=%s\n' "${PROTONPATH:-}"
+    if [[ -n $game ]]; then
+        h=$(sha256sum -- "$game" | cut -d' ' -f1) || h=unreadable
+        printf 'game exe sha256: %s\n' "$h"
+    fi
+    printf 'cmd: '
+    printf '%q ' "${cmd[@]}"
+    printf '\n--- env ---\n'
+    env | sort
+    printf -- '--- end env ---\n'
+} >> "$debug_log" 2>&1 || true
 cd -- "$data"
-exec "${cmd[@]}"
+child_log=$cache/vodka-child.log
+printf '\n=== child output %s (pid %s) ===\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$$" >> "$child_log" 2>/dev/null || true
+set +e
+# The child's stderr goes to a temp file, then is appended to the log and
+# replayed on the parent's stderr: the launcher's prepare-shaders fallback
+# reads the child's stderr for "unrecognized subcommand" from old cores.
+child_err=$(mktemp) || exit 1
+"${cmd[@]}" 2>"$child_err" | tee -a "$child_log"
+rc=${PIPESTATUS[0]}
+cat "$child_err" >> "$child_log" 2>/dev/null
+cat "$child_err" 1>&2
+rm -f -- "$child_err"
+printf 'child exited rc=%s at %s\n\n' "$rc" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$debug_log" 2>&1 || true
+exit "$rc"

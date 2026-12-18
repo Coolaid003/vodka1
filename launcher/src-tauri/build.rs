@@ -20,7 +20,7 @@ fn emit_shipped_shaders() {
             };
             let shipped = match ext.to_ascii_lowercase().as_str() {
                 "hlsl" => path.with_extension("dxil"),
-                "views" | "interface" => path,
+                "views" | "interface" | "cbvs" | "srvs" | "tsrvs" | "tuavs" => path,
                 _ => continue,
             };
             if let Some(name) = shipped.file_name().and_then(|n| n.to_str()) {
@@ -49,10 +49,59 @@ fn emit_shipped_shaders() {
 
 fn main() {
     println!("cargo:rerun-if-changed=icons/icon.ico");
+    println!("cargo:rerun-if-changed=icons/icon.png");
     // Release identity checked by scripts/build-release.ps1 (see apps/larp/build.rs).
     println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
     let id = env::var("VODKA_BUILD_ID").ok().filter(|v| !v.is_empty());
-    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.as_deref().unwrap_or("dev"));
+    println!("cargo:rustc-env=VODKA_BUILD_ID={}", id.unwrap_or_else(dev_build_id));
+    println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
+    let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
+    println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
     emit_shipped_shaders();
     tauri_build::build();
+}
+
+/// Development builds embed a parseable build ID in the release format
+/// (`<commit12>-<yyyyMMddHHmmss>`) so their own `.old` self-update backups
+/// are recognized by `cleanup_backup` instead of being mistaken for user files.
+fn dev_build_id() -> String {
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            let s = String::from_utf8(o.stdout).ok()?;
+            let s = s.trim().to_ascii_lowercase();
+            (s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit())).then_some(s)
+        })
+        .unwrap_or_else(|| "000000000000".into());
+    format!("{commit}-{}", build_time_stamp())
+}
+
+/// Local `yyyyMMddHHmmss` for now, without chrono (build scripts get no
+/// package dependencies).
+fn build_time_stamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let days = secs / 86400;
+    let rem = secs % 86400;
+    let (h, m, s) = ((rem / 3600) % 24, (rem / 60) % 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    format!("{y:04}{mo:02}{d:02}{h:02}{m:02}{s:02}")
+}
+
+/// Howard Hinnant's civil_from_days: days since 1970-01-01 to (y, m, d).
+fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468;
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (mp * 306 + 5) / 10 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
 }

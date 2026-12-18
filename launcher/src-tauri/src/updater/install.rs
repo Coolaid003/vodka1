@@ -1,54 +1,112 @@
 //! Validate the whole package before moving any installed files. Keep backups
 //! until the new launcher starts successfully, including a separate running exe.
 use super::*;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
+#[derive(Debug)]
 pub(super) struct Package {
     entries: Vec<(PathBuf, Vec<u8>)>,
-    launcher: Option<Vec<u8>>,
+    pub(super) launcher: Option<Vec<u8>>,
     vodka: bool,
 }
 
-pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
-    let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
-    let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+/// Read all release entries from a download, auto-detecting the archive
+/// format by magic bytes. Entries that fail `allowed_release_entry` are
+/// skipped *before* their bytes are read. Returns (path, bytes) pairs with
+/// any top-level directory prefix (e.g. `vodka/` in tarballs) stripped.
+fn read_archive(mut file: File) -> Result<Vec<(PathBuf, Vec<u8>)>> {
+    // Callers pass files positioned at the end (freshly finished writers).
+    file.rewind().context("Rewinding archive")?;
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).context("Reading archive header")?;
+    // GzDecoder must start at byte 0; ZIP scans for its own end record.
+    file.rewind().context("Rewinding archive")?;
+
+    match magic {
+        [0x50, 0x4b] => {
+            // ZIP (PK\x03\x04)
+            let mut archive = ZipArchive::new(file).context("Opening ZIP archive")?;
+            let mut entries = Vec::with_capacity(archive.len());
+            for i in 0..archive.len() {
+                let mut member = archive.by_index(i).context("Reading ZIP entry")?;
+                if member.is_dir() {
+                    continue;
+                }
+                let Some(rel) = allowed_release_entry(member.name()) else {
+                    continue;
+                };
+                let mut buf = Vec::with_capacity(member.size().min(MAX_RELEASE_MEMBER) as usize);
+                member
+                    .by_ref()
+                    .take(MAX_RELEASE_MEMBER + 1)
+                    .read_to_end(&mut buf)
+                    .with_context(|| format!("Extracting ZIP entry {}", rel.display()))?;
+                entries.push((rel, buf));
+            }
+            Ok(entries)
+        }
+        [0x1f, 0x8b] => {
+            // GZIP (tar.gz)
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(file));
+            let mut entries = Vec::new();
+            for entry in archive.entries().context("Reading tar entries")? {
+                let mut entry = entry.context("Reading tar entry")?;
+                if !entry.header().entry_type().is_file() {
+                    continue;
+                }
+                let path_ref = entry.path().context("Reading tar entry path")?;
+                let raw_path = path_ref.to_string_lossy().to_owned();
+                // Strip the top-level "vodka/" directory prefix if present.
+                let path = raw_path.strip_prefix("vodka/").unwrap_or(&raw_path).to_owned();
+                let Some(rel) = allowed_release_entry(&path) else {
+                    continue;
+                };
+                let mut buf = Vec::with_capacity(entry.size().min(MAX_RELEASE_MEMBER) as usize);
+                entry
+                    .read_to_end(&mut buf)
+                    .with_context(|| format!("Extracting tar entry {}", rel.display()))?;
+                entries.push((rel, buf));
+            }
+            Ok(entries)
+        }
+        [a, b] => bail!("Unknown archive format: 0x{a:02x} 0x{b:02x}"),
+    }
+}
+
+/// Validate, deduplicate, and classify archive entries into a `Package`.
+/// Entries arrive from `read_archive` already filtered and normalized.
+/// The launcher binary is identified by `launcher_name()` — any entry whose
+/// path matches is extracted as the launcher; everything else is a payload
+/// entry installed relative to the root directory.
+fn build_package(
+    entries: Vec<(PathBuf, Vec<u8>)>,
+    rollback: Option<&str>,
+) -> Result<Package> {
+    let launcher = super::launcher_name();
+    let mut package_entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut launcher_bytes: Option<Vec<u8>> = None;
     let mut installed_vodka_exe = false;
 
     let mut paths = std::collections::HashSet::new();
     let mut remaining = MAX_RELEASE_ZIP;
-    for i in 0..archive.len() {
-        let mut member = archive.by_index(i).context("Reading ZIP entry")?;
-        if member.is_dir() {
-            continue;
-        }
-        let Some(rel) = allowed_release_entry(member.name()) else {
-            continue;
-        };
+
+    for (rel, bytes) in entries {
         ensure!(
             paths.insert(rel.to_string_lossy().to_ascii_lowercase()),
             "Duplicate release entry {}",
             rel.display()
         );
         ensure!(
-            member.size() <= MAX_RELEASE_MEMBER.min(remaining),
+            bytes.len() as u64 <= MAX_RELEASE_MEMBER.min(remaining),
             "Archive member {} exceeds size limit",
             rel.display()
         );
-        let mut bytes = Vec::with_capacity(member.size().min(MAX_RELEASE_MEMBER) as usize);
-        member
-            .by_ref()
-            .take(MAX_RELEASE_MEMBER.min(remaining) + 1)
-            .read_to_end(&mut bytes)
-            .with_context(|| format!("Extracting {}", rel.display()))?;
-        ensure!(
-            bytes.len() as u64 == member.size(),
-            "Archive member {} exceeded size limit",
-            rel.display()
-        );
         remaining -= bytes.len() as u64;
+
         if rel == Path::new("vodka.exe")
             || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
+            || rel == Path::new(launcher)
         {
             ensure!(
                 !bytes.is_empty(),
@@ -56,36 +114,37 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
+
+        if rel == Path::new(launcher) {
             launcher_bytes = Some(bytes);
         } else {
             if rel == Path::new("vodka.exe") {
                 installed_vodka_exe = true;
             }
-            entries.push((rel, bytes));
+            package_entries.push((rel, bytes));
         }
     }
 
     ensure!(
         installed_vodka_exe
-            || entries
+            || package_entries
                 .iter()
                 .any(|(path, _)| path == Path::new("larp.exe")),
         "Downloaded release archive is missing the core executable"
     );
     ensure!(
         !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded VODKA release is missing vodka-launcher.exe"
+        "Downloaded VODKA release is missing {launcher}"
     );
 
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
-    // before touching shader-replace/ or the launcher executable.
+    // Replace vodka.exe first so if an external game process holds a lock we
+    // abort cleanly before touching shader-replace/ or the launcher executable.
     let core = if installed_vodka_exe {
         "vodka.exe"
     } else {
         "larp.exe"
     };
-    entries.sort_by_key(|(rel, _)| rel != Path::new(core));
+    package_entries.sort_by_key(|(rel, _)| rel != Path::new(core));
 
     if let Some(tag) = rollback {
         ensure!(
@@ -95,13 +154,22 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         let launcher = launcher_bytes
             .as_deref()
             .context("Rollback requires a launcher")?;
-        history::verify_pair(tag, &entries[0].1, launcher)?;
+        history::verify_pair(tag, &package_entries[0].1, launcher)?;
     }
+
     Ok(Package {
-        entries,
+        entries: package_entries,
         launcher: launcher_bytes,
         vodka: installed_vodka_exe,
     })
+}
+
+pub(super) fn unpack(
+    file: File,
+    rollback: Option<&str>,
+) -> Result<Package> {
+    let entries = read_archive(file)?;
+    build_package(entries, rollback)
 }
 
 include!(concat!(
@@ -472,7 +540,8 @@ pub(super) fn apply(
             let dest = root.join(rel);
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join(super::launcher_name());
+
         let mut launchers = Vec::new();
         let mut target = current;
         if let (Some(current), Some(bytes)) = (current, &package.launcher) {
@@ -492,7 +561,11 @@ pub(super) fn apply(
         for (file, dest, bytes, running) in launchers {
             journal.replace(dest, file, bytes, running)?;
         }
+
+        // Execve needs the execute bit on the replaced binary; staged temp
+        // files are 0o600 and the kernel refuses without it.
         if let Some(target) = target {
+            ensure_execute(target).context("Fixing execute permission on target")?;
             launch(target)?;
         }
         Ok(())
@@ -501,6 +574,35 @@ pub(super) fn apply(
         return Err(journal.restore(error));
     }
     Ok((package.launcher, package.vodka))
+}
+
+/// Ensure the target file has at least one execute bit set.
+///
+/// Temp files created during staging use mode 0o600 (rw-------) which lacks
+/// the execute bit. On Linux the kernel's `execve()` fails with EACCES for
+/// files without it, even when the owner can read and write.
+///
+/// Returns `true` if the mode was fixed (execute bits were missing and were
+/// added), `false` if the file already had execute permission.
+pub fn ensure_execute(target: &Path) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        let metadata = target.metadata()?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o111 != 0 {
+            return Ok(false);
+        }
+        let mut perms = metadata.permissions().clone();
+        perms.set_mode(mode | 0o111);
+        fs::set_permissions(target, perms)?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        // PE files carry no mode bits; a .exe is always executable.
+        let _ = target.metadata()?;
+        Ok(false)
+    }
 }
 
 #[cfg(test)]
@@ -526,7 +628,7 @@ mod tests {
     fn rollback_targets_the_configured_core_without_migrating_settings() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path();
-        let current = base.join("vodka-launcher.exe");
+        let current = base.join(super::launcher_name());
         let sibling = base.join("vodka.exe");
         let chosen = base.join("separate/vodka.exe");
         let other = base.join("game.exe");
@@ -582,6 +684,69 @@ mod tests {
         assert!(unpack(writer.finish().unwrap(), Some("v0.5.0")).is_err());
     }
 
+    fn tarball(entries: &[(&str, &[u8])]) -> File {
+        // `entries` are the paths *inside* the tarball, i.e. with the
+        // `vodka/` prefix that the real Linux release asset ships.
+        let file = tempfile::tempfile().unwrap();
+        let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+        let mut tar = tar::Builder::new(enc);
+        for (path, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, path, std::io::Cursor::new(*data))
+                .unwrap();
+        }
+        let encoder = tar.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn tarball_releases_strip_the_vodka_prefix_and_build_a_package() {
+        let launcher_path = format!("vodka/{}", super::launcher_name());
+        let file = tarball(&[
+            ("vodka/vodka.exe", b"new core"),
+            (launcher_path.as_str(), b"new launcher"),
+            ("vodka/README.md", b"updated readme"),
+        ]);
+        let package = unpack(file, None).unwrap();
+        assert_eq!(package.launcher.as_deref(), Some(b"new launcher".as_slice()));
+        assert!(package.vodka);
+        let names: Vec<&Path> = package.entries.iter().map(|(p, _)| p.as_path()).collect();
+        // The vodka/ prefix is gone; the launcher itself is not a payload entry.
+        assert!(names.contains(&Path::new("vodka.exe")));
+        assert!(names.contains(&Path::new("README.md")));
+        assert!(!names.iter().any(|p| p.file_name().unwrap() == super::launcher_name()));
+    }
+
+    #[test]
+    fn read_archive_detects_the_format_from_magic_bytes() {
+        // ZIP magic -> ZIP reader.
+        let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        zip.start_file("vodka.exe", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"core").unwrap();
+        let file = zip.finish().unwrap();
+        let entries = read_archive(file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_path(), Path::new("vodka.exe"));
+
+        // GZIP magic -> tar reader.
+        let file = tarball(&[("vodka/vodka.exe", b"core")]);
+        let entries = read_archive(file).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.as_path(), Path::new("vodka.exe"));
+    }
+
+    #[test]
+    fn unknown_archive_magic_is_rejected() {
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(b"\x00\x01not an archive at all").unwrap();
+        let err = unpack(file, None).unwrap_err();
+        assert!(err.to_string().contains("Unknown archive format"), "{}", err);
+    }
+
     #[cfg(windows)]
     fn deny_rename(path: &Path) -> File {
         use std::os::windows::fs::OpenOptionsExt;
@@ -594,7 +759,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let current = root.join("portable.exe");
-        let canonical = root.join("vodka-launcher.exe");
+        let canonical = root.join(super::launcher_name());
         let core = root.join("vodka.exe");
         let shaders = root.join("shader-replace");
         fs::write(&current, b"portable").unwrap();
@@ -616,7 +781,8 @@ mod tests {
         let locked = deny_rename(&canonical);
         for _ in 0..2 {
             let err = attempt().unwrap_err();
-            assert!(err.to_string().contains("vodka-launcher.exe"));
+            let launcher = super::launcher_name().to_owned();
+            assert!(err.to_string().contains(&launcher));
             assert_eq!(fs::read(&core).unwrap(), b"original");
             assert_eq!(fs::read(&canonical).unwrap(), b"installed");
             assert_eq!(fs::read(&current).unwrap(), b"portable");
@@ -674,7 +840,7 @@ mod tests {
     fn failed_launch_preserves_files_replaced_by_another_process() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(super::launcher_name());
         let script = root.join("scripts/get-runtimes.ps1");
         let shader = root.join("shader-replace/0123456789abcdef.pixel.dxil");
         fs::write(&current, b"original launcher").unwrap();
@@ -717,7 +883,7 @@ mod tests {
     fn rollback_accepts_an_already_removed_new_file() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(super::launcher_name());
         fs::write(&current, b"old").unwrap();
         let err = apply(package(), root, Some(&current), |_| {
             fs::remove_file(root.join("vodka.exe"))?;
@@ -745,7 +911,7 @@ mod tests {
         let core = root.join("vodka.exe");
         let portable = tempfile::tempdir().unwrap();
         let launcher_dir = if separate { portable.path() } else { root };
-        let current = launcher_dir.join("vodka-launcher.exe");
+        let current = launcher_dir.join(super::launcher_name());
         let previous = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;launcher-config.json";
         fs::write(&current, previous).unwrap();
         fs::write(&core, b"original").unwrap();
@@ -793,7 +959,7 @@ mod tests {
             let original = [
                 "vodka.exe",
                 "renamed.exe",
-                "vodka-launcher.exe",
+                super::launcher_name(),
                 "shader-replace/adc5c689b0552cc2.mesh.dxil",
                 "mods/sample.dll",
                 "cache/file",
@@ -837,7 +1003,7 @@ mod tests {
     fn successful_install_preserves_unrelated_shader_and_user_state() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(super::launcher_name());
         fs::write(&current, b"old launcher").unwrap();
         let custom = [
             "shader-replace/1111222233334444.pixel.dxil",
@@ -886,7 +1052,7 @@ mod tests {
         // Keep the fixture hermetic: validate the launch target, never run it.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(super::launcher_name());
         let core = root.join("vodka.exe");
         fs::write(&current, b"previous launcher").unwrap();
         fs::write(&core, b"previous runtime").unwrap();
@@ -902,5 +1068,191 @@ mod tests {
             fs::read(append_suffix(&current, ".old")).unwrap(),
             b"previous launcher"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // ensure_execute unit tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_execute_adds_missing_execute_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("no-execute.bin");
+        fs::write(&target, b"binary").unwrap();
+
+        // Set mode 0o600 (rw-------), no execute bit.
+        let mut perms = fs::metadata(&target)
+            .unwrap()
+            .permissions()
+            .clone();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o600);
+        fs::set_permissions(&target, perms).unwrap();
+
+        // Before: no execute.
+        let before = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(before & 0o111, 0);
+
+        let fixed = ensure_execute(&target).unwrap();
+        assert!(fixed, "should report that execute was added");
+
+        // After: execute bits present.
+        let after = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert!(after & 0o111 != 0, "mode {:o} should have execute", after);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_execute_noop_when_execute_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("with-execute.bin");
+        fs::write(&target, b"binary").unwrap();
+
+        let mut perms = fs::metadata(&target)
+            .unwrap()
+            .permissions()
+            .clone();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(&target, perms).unwrap();
+
+        assert!(!ensure_execute(&target).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_execute_fixes_group_execute_only() {
+        // Mode 0o620: rw- w-- ---  (owner rw, group w, others none).
+        // No execute at all.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("group-w-only.bin");
+        fs::write(&target, b"binary").unwrap();
+
+        let mut perms = fs::metadata(&target)
+            .unwrap()
+            .permissions()
+            .clone();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o620);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let before = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(before & 0o111, 0);
+
+        assert!(ensure_execute(&target).unwrap());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_execute_preserves_other_bits() {
+        // Mode 0o640 (rw-r-----) — execute bits are missing from all three
+        // groups. ensure_execute should add them without disturbing existing
+        // read/write bits. 0o640 | 0o111 = 0o751.
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("setuid.bin");
+        fs::write(&target, b"binary").unwrap();
+
+        let mut perms = fs::metadata(&target)
+            .unwrap()
+            .permissions()
+            .clone();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o640);
+        fs::set_permissions(&target, perms).unwrap();
+
+        ensure_execute(&target).unwrap();
+
+        let after = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        // Owner bits: rw- → rwx (0o600 | 0o111 = 0o700, at least rw- preserved).
+        assert!((after & 0o700) >= 0o600, "owner bits {:o} should preserve rw-", after & 0o700);
+        // Group read preserved (0o040) even though group execute (0o020) was added.
+        assert_eq!(after & 0o040, 0o040);
+        // All three execute bits present (0o111 added to the original mode).
+        assert_eq!(after & 0o111, 0o111);
+    }
+
+    // -----------------------------------------------------------------------
+    // apply integration test for the permission fix
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn apply_fixes_target_permissions_before_launch() {
+        // Simulates the real bug: a temp file created by stage() has
+        // mode 0o600 (no execute), which causes EACCES when launched.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Create target file with 0o600 — the bug condition.
+        let target = root.join(super::launcher_name());
+        fs::write(&target, b"original").unwrap();
+        let mut perms = fs::metadata(&target)
+            .unwrap()
+            .permissions()
+            .clone();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o600);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let before = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(before, 0o600);
+
+        // Apply with a launch closure that verifies the fix was applied.
+        apply(package(), root, Some(&target), |launch_target| {
+            // The launch target should be the same file we set up.
+            assert_eq!(launch_target, target);
+
+            // Permissions should have execute bits now.
+            let mode = fs::metadata(launch_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert!(
+                mode & 0o111 != 0,
+                "launch target mode {:o} should have execute bits (was {:o})",
+                mode,
+                before
+            );
+
+            Ok(())
+        })
+        .unwrap();
+
+        // Verify the file was backed up.
+        let old = append_suffix(&target, ".old");
+        assert!(old.exists(), "original should be .old");
+    }
+
+    #[test]
+    fn apply_noop_when_target_already_has_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let target = root.join(super::launcher_name());
+        fs::write(&target, b"original").unwrap();
+
+        // Set mode 0o755 — already has execute.
+        let mut perms = fs::metadata(&target)
+            .unwrap()
+            .permissions()
+            .clone();
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(0o755);
+        fs::set_permissions(&target, perms).unwrap();
+
+        let _fixed = false;
+        apply(package(), root, Some(&target), |_| {
+            Ok(())
+        })
+        .unwrap();
+
+        // Verify the target still has the correct content.
+        assert_eq!(fs::read(&target).unwrap(), b"new launcher");
     }
 }
