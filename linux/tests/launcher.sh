@@ -156,7 +156,7 @@ mapfile -d '' -t args < "$RECORD"
 [[ ${args[2]} == "Z:${game//\//\\}" && ${args[3]} == --console && ${args[4]} == series-s ]]
 [[ ${args[5]} == -- && ${args[6]} == --execute && ${args[7]} == "literal \$HOME" ]]
 grep -Fxq "$LARP_LINUX_DATA" "$RECORD.env"
-grep -Fxq 'test=n;d3dcompiler_47=n' "$RECORD.env"
+grep -Fxq 'test=n;d3dcompiler_47=n;xinput1_4=n,b' "$RECORD.env"
 grep -Fq '/existing' "$RECORD.env"
 rc=0
 STATUS=17 LARP_GAME_EXE="$game" bash "$run" || rc=$?
@@ -293,7 +293,7 @@ reject 'Missing native d3d12.dll' bash "$setup"
 for dll in d3d12 d3d12core dxgi; do fake_pe '' '\x64\x86' > "$bin/$dll.dll"; done
 bash "$run" --config
 grep -Fxq '' "$RECORD.log-path"
-grep -Fxq 'test=n;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n' "$RECORD.env"
+grep -Fxq 'test=n;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n;xinput1_4=n,b' "$RECORD.env"
 LARP_LOG_FILE="$scratch/wine log.txt" bash "$run" --config
 grep -Fxq "Z:${scratch//\//\\}\\wine log.txt" "$RECORD.log-path"
 bash "$run" "$game"
