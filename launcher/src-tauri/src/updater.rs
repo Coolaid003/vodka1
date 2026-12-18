@@ -783,11 +783,17 @@ impl UpdateTarget<'_> {
         // A different user's portable launcher can share either directory.
         // Hold both locks through replacement, restart and any rollback.
         let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
-        install::apply(package, original_root, Some(self.current), |_| {
-            // The journal replaces this exact executable too. Relaunch it so
-            // portable paths and renamed launchers retain their .old cleanup.
-            // Only its bootstrap may migrate legacy settings.
-            launch(self.current)
+        // The bundle runs the launcher next to vodka.exe, linux/ and
+        // shader-replace/. A launcher that already sits in the root is
+        // relaunched so its own .old cleanup runs; a dev build or portable
+        // copy from elsewhere hands off to the canonical copy in the root.
+        let relaunch_current = self
+            .current
+            .parent()
+            .and_then(|dir| dir.canonicalize().ok())
+            == Some(original_root.to_path_buf());
+        install::apply(package, original_root, Some(self.current), move |target| {
+            launch(if relaunch_current { self.current } else { target })
         })?;
         Ok(())
     }
@@ -1384,13 +1390,13 @@ mod tests {
     fn future_sidecars_install_roll_back_and_retire_with_the_incoming_pack() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(launcher_name());
         fs::write(&current, b"launcher").unwrap();
         let shader = "shader-replace/0123456789abcdef.compute.dxil";
         let sidecar = "shader-replace/0123456789abcdef.compute.meta";
         let apply = |include: bool, fail: bool| {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-            for name in ["vodka-launcher.exe", "vodka.exe", shader]
+            for name in [launcher_name(), "vodka.exe", shader]
                 .into_iter()
                 .chain(include.then_some(sidecar))
             {
@@ -1433,7 +1439,7 @@ mod tests {
             crate::pcsetup::SHADOW_OD,
             ".shader-pack-version",
         ];
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(launcher_name());
         let new = "2dc364df5d3278b8.compute.dxil";
         for name in stale.into_iter().chain([new, "custom.dxil", "notes.txt"]) {
             fs::write(dir.join(name), name).unwrap();
@@ -1442,7 +1448,7 @@ mod tests {
         fs::write(root.join("vodka.exe"), b"original core").unwrap();
         let attempt = |fail: bool| {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-            for name in ["vodka-launcher.exe", "vodka.exe", &format!("shader-replace/{new}")] {
+            for name in [launcher_name(), "vodka.exe", &format!("shader-replace/{new}")] {
                 zip.start_file(name, SimpleFileOptions::default()).unwrap();
                 zip.write_all(b"new").unwrap();
             }
@@ -1487,7 +1493,7 @@ mod tests {
                 zip.write_all(name.as_bytes()).unwrap();
             };
             add("vodka.exe");
-            add("vodka-launcher.exe");
+            add(launcher_name());
             add(&format!("{stem}.dxil"));
             if promoted {
                 for name in &sidecars {
@@ -1502,7 +1508,7 @@ mod tests {
         for name in &sidecars {
             assert_eq!(fs::read(root.join(name)).unwrap(), name.as_bytes());
         }
-        let current = root.join("vodka-launcher.exe");
+        let current = root.join(launcher_name());
         fs::write(&current, b"running launcher").unwrap();
         let failed = install::apply(package(false), root, Some(&current), |_| {
             assert!(sidecars.iter().all(|name| !root.join(name).exists()));
