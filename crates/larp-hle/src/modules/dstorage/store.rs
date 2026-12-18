@@ -35,7 +35,7 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
@@ -586,7 +586,7 @@ fn append_batch_with(
     let mut stored_bytes = 0u64;
 
     for entry in pending {
-        let bytes = &entry.bytes.data;
+        let bytes = entry.bytes.data.bytes();
         let (Ok(path_len), Ok(len)) = (u32::try_from(entry.path.len()), u32::try_from(bytes.len())) else {
             oversized += 1;
             continue;
@@ -705,7 +705,7 @@ fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
     let mut bytes = 0;
     let mut count = 0;
     for entry in queue.iter().take(WRITE_BATCH_MAX) {
-        let next = bytes + entry.bytes.data.len();
+        let next = bytes + entry.bytes.data.bytes().len();
         if count != 0 && next > WRITE_BATCH_BYTES {
             break;
         }
@@ -907,47 +907,71 @@ enum Unread {
     Bad,
 }
 
-/// Decoded bytes held for the writer; their room in its queue is given
-/// back when they are dropped.
-pub(crate) struct Kept {
-    data: Vec<u8>,
-    store: &'static Store,
+// A file-backed zlib miss can already own an immutable RAM-cache buffer.
+// Other decoders write straight into guest memory and still require a copy.
+enum Payload {
+    Owned(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
 }
 
-impl Drop for Kept {
+impl Payload {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
+pub(crate) struct Kept {
+    // Fields drop in declaration order. Release the writer's reference
+    // before returning the charge, including on cancellation and I/O error.
+    data: Payload,
+    reservation: Reservation,
+}
+
+struct Reservation {
+    store: &'static Store,
+    charge: u64,
+}
+
+impl Drop for Reservation {
     fn drop(&mut self) {
-        let n = self.data.len() as u64;
-        // Return the reservation only after freeing the payload. Another
-        // producer may claim the entire allowance immediately.
-        drop(std::mem::take(&mut self.data));
-        self.store.pending.fetch_sub(n, Relaxed);
+        self.store.pending.fetch_sub(self.charge, Relaxed);
     }
 }
 
 impl Store {
-    fn keep(&'static self, bytes: &[u8]) -> Option<Kept> {
+    fn reserve(&'static self, charge: u64) -> Option<Reservation> {
         if !self.writing.load(Acquire) {
             return None;
         }
-        // A rejected reservation must never consume another producer's room.
-        let n = bytes.len() as u64;
         let reserved = self.pending.fetch_update(Relaxed, Relaxed, |used| {
-            used.checked_add(n).filter(|&total| total <= QUEUE_BYTES)
+            used.checked_add(charge).filter(|&total| total <= QUEUE_BYTES)
         });
         if reserved.is_err() {
             self.dropped.fetch_add(1, Relaxed);
             return None;
         }
-        // A disk cache is optional. A failed copy allocation must leave
-        // the decoded destination and all future reservations usable.
+        Some(Reservation { store: self, charge })
+    }
+
+    fn keep(&'static self, bytes: &[u8]) -> Option<Kept> {
+        let reservation = self.reserve(bytes.len() as u64)?;
         let mut data = Vec::new();
         if data.try_reserve_exact(bytes.len()).is_err() {
-            self.pending.fetch_sub(n, Relaxed);
             self.dropped.fetch_add(1, Relaxed);
             return None;
         }
         data.extend_from_slice(bytes);
-        Some(Kept { data, store: self })
+        Some(Kept { data: Payload::Owned(data), reservation })
+    }
+
+    fn keep_shared(&'static self, data: Arc<Vec<u8>>) -> Option<Kept> {
+        // A short inflate can retain more than its valid prefix. Do not
+        // undercharge the queue even if the RAM cache evicts it immediately.
+        let reservation = self.reserve(data.capacity() as u64)?;
+        Some(Kept { data: Payload::Shared(data), reservation })
     }
 }
 
@@ -1010,25 +1034,32 @@ impl Wanted<'_> {
         }
     }
 
-    /// A copy of `bytes` for the writer, if its queue has room for them.
-    pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
+    fn writer_for(&self, len: usize) -> Option<&'static Store> {
         let store = current_store()?;
         let remaining = if self.key.plain_zlib() {
             store.zlib_cap.saturating_sub(store.zlib_bytes.load(Relaxed))
         } else {
             store.bcpack_cap.saturating_sub(store.bcpack_bytes.load(Relaxed))
         };
-        if (RECORD_HEAD + self.file.path.len() + bytes.len()) as u64 > remaining {
+        if (RECORD_HEAD + self.file.path.len() + len) as u64 > remaining {
             store.over_cap.fetch_add(1, Relaxed);
             return None;
         }
-        store.keep(bytes)
+        Some(store)
+    }
+
+    pub(crate) fn keep(&self, bytes: &[u8]) -> Option<Kept> {
+        self.writer_for(bytes.len())?.keep(bytes)
+    }
+
+    pub(super) fn keep_shared(&self, data: Arc<Vec<u8>>) -> Option<Kept> {
+        self.writer_for(data.len())?.keep_shared(data)
     }
 
     /// Hands a request's decoded bytes (its decode and destination done) to
     /// the writer.
     pub(crate) fn put(self, bytes: Kept) {
-        let store = bytes.store;
+        let store = bytes.reservation.store;
         let entry = Entry {
             key: self.key,
             path: self.file.path.clone(),
@@ -1271,11 +1302,21 @@ mod tests {
         };
         let flush = |files: &mut Files| {
             let entry = store.queue.lock().unwrap().pop_front().unwrap();
-            assert_eq!(entry.bytes.data, payload);
+            assert_eq!(entry.bytes.data.bytes(), payload);
             append_entry(store, files, &entry, &mut Vec::new()).unwrap();
         };
+        inflate_cache::tests::LIMIT.set(Some(1 << 20));
         assert!(matches!(run(req), Served::Decoded));
+        let inflate_cache::Lookup::Hit(decoded) = inflate_cache::lookup(&req) else {
+            panic!("missing decoded entry");
+        };
+        {
+            let queue = store.queue.lock().unwrap();
+            assert_eq!(queue.front().unwrap().bytes.data.bytes().as_ptr(), decoded.as_ptr());
+        }
+        drop(decoded);
         flush(&mut files);
+        assert_eq!(store.pending.load(Relaxed), 0);
         // Reopening changes the RAM generation but preserves the disk key.
         drop(files);
         let mut files = load(store, &dir.0).unwrap();
@@ -1304,6 +1345,19 @@ mod tests {
         assert!(matches!(run(large), Served::Decoded));
         flush(&mut files);
         assert!(matches!(run(large), Served::Stored));
+
+        // A valid, uncached stream must not be published if its destination refuses the write.
+        let mut untouched = vec![0xa5; size as usize + 1];
+        let refused = Request {
+            destination_size: size + 1,
+            destination: untouched.as_mut_ptr().cast(),
+            ..req
+        };
+        assert!(wanted(&refused, file).unwrap().get().is_none());
+        assert!(execute(&refused, Some(&Destination::Refused)).is_err());
+        assert!(untouched.iter().all(|&byte| byte == 0xa5));
+        assert!(store.queue.lock().unwrap().is_empty());
+        assert_eq!(store.pending.load(Relaxed), 0);
 
         // An incomplete stream must never enter the queue, including on replay.
         let mut out = vec![0xa5; size as usize];
@@ -1348,6 +1402,29 @@ mod tests {
         wanted(4).put(delayed);
         assert!(store.queue.lock().unwrap().is_empty());
         assert_eq!(store.pending.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_writer_charges_the_allocation_and_only_exposes_the_valid_prefix() {
+        static STORE: LazyLock<Store> = LazyLock::new(|| Store::new(Path::new(""), u64::MAX));
+        let mut data = Vec::with_capacity(65536);
+        data.extend_from_slice(&[1, 2, 3]);
+        let data = Arc::new(data);
+        let charge = data.capacity() as u64;
+        STORE.pending.store(QUEUE_BYTES - charge + 1, Relaxed);
+        assert!(STORE.keep_shared(data.clone()).is_none());
+        assert_eq!(STORE.pending.load(Relaxed), QUEUE_BYTES - charge + 1);
+        STORE.pending.store(0, Relaxed);
+        let kept = STORE.keep_shared(data.clone()).unwrap();
+        assert_eq!(STORE.pending.load(Relaxed), charge);
+        assert_eq!(kept.data.bytes().as_ptr(), data.as_ptr());
+        drop(data);
+        assert_eq!(kept.data.bytes(), &[1, 2, 3]);
+        drop(kept);
+        assert_eq!(STORE.pending.load(Relaxed), 0);
+        STORE.stop_writing();
+        assert!(STORE.keep_shared(Arc::new(vec![1])).is_none());
+        assert_eq!(STORE.pending.load(Relaxed), 0);
     }
 
     #[test]
@@ -1489,7 +1566,7 @@ mod tests {
         let _files = load(&reopened, &dir.0).unwrap();
         for entry in [&saved, &pending[0], &pending[1]] {
             let hit = Wanted { key: entry.key, file: &file };
-            assert_eq!(hit.get_from(&reopened).unwrap().bytes(), entry.bytes.data);
+            assert_eq!(hit.get_from(&reopened).unwrap().bytes(), entry.bytes.data.bytes());
         }
     }
 
@@ -1811,7 +1888,7 @@ mod tests {
         for expected in [&[15 * mib][..], &[mib + 1, 15 * mib - 1], &[16 * mib + 1], &[1]] {
             batch.clear();
             take_batch(&mut queue, &mut batch);
-            assert_eq!(batch.iter().map(|entry| entry.bytes.data.len()).collect::<Vec<_>>(), expected);
+            assert_eq!(batch.iter().map(|entry| entry.bytes.data.bytes().len()).collect::<Vec<_>>(), expected);
         }
         assert!(queue.is_empty());
     }
@@ -1825,7 +1902,7 @@ mod tests {
         for entry in batch {
             let offset = data.len() as u64;
             let path_len = (entry.path.len() as u32).to_le_bytes();
-            let bytes = &entry.bytes.data;
+            let bytes = entry.bytes.data.bytes();
             data.extend_from_slice(b"LDSR");
             data.extend_from_slice(&path_len);
             data.extend_from_slice(&entry.key.0);
@@ -1884,7 +1961,7 @@ mod tests {
             };
             assert_eq!(
                 hit.get_from(&reopened).unwrap().bytes(),
-                &entry.bytes.data[..]
+                entry.bytes.data.bytes()
             );
         }
     }

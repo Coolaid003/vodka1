@@ -1726,8 +1726,21 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     }
     let source = unpacked_source(request, bc)?;
     if let Some(miss) = miss {
-        let entry = miss.serve(request, source)?;
-        return write_decoded(request, into, wanted, |out| entry.fill(request, out));
+        return match (miss.serve(request, source)?, wanted) {
+            (inflate_cache::Entry::Decoded(bytes), Some(wanted)) => {
+                // Publish only after a successful destination write. The disk
+                // writer and RAM cache can read the same immutable prefix.
+                let served = write_decoded(request, into, None, |out| {
+                    out[..bytes.len()].copy_from_slice(&bytes);
+                    Ok(bytes.len())
+                })?;
+                if let Some(kept) = stats::timed(Phase::Store, || wanted.keep_shared(bytes)) {
+                    wanted.put(kept);
+                }
+                Ok(served)
+            }
+            (entry, wanted) => write_decoded(request, into, wanted, |out| entry.fill(request, out)),
+        };
     }
     write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
 }
