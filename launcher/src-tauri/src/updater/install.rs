@@ -532,11 +532,6 @@ pub(super) fn apply(
         created: Vec::new(),
     };
     let result = (|| -> Result<()> {
-        eprintln!("[APPLY] === apply() starting ===");
-        eprintln!("[APPLY] root = {}", root.display());
-        eprintln!("[APPLY] current = {:?}", current.map(|p| p.display().to_string()));
-        eprintln!("[APPLY] package.entries = {} entries, package.launcher = {:?}", package.entries.len(), package.launcher.as_ref().map(|b| b.len()));
-
         // Finish every fallible write (including a separate launcher volume)
         // before moving any original. Only the renames need rolling back.
         let mut staged = Vec::with_capacity(package.entries.len());
@@ -546,67 +541,32 @@ pub(super) fn apply(
             staged.push((stage(&dest, bytes)?, dest, bytes));
         }
         let canonical = root.join(super::launcher_name());
-        eprintln!("[APPLY] canonical = {}", canonical.display());
-        eprintln!("[APPLY] canonical.is_file() = {}", canonical.is_file());
 
         let mut launchers = Vec::new();
         let mut target = current;
         if let (Some(current), Some(bytes)) = (current, &package.launcher) {
-            let canon_canon = fs::canonicalize(&canonical).ok();
-            let curr_canon = fs::canonicalize(current).ok();
-            let same = canon_canon == curr_canon;
-            eprintln!("[APPLY] current = {} (canonical: {:?})", current.display(), curr_canon);
-            eprintln!("[APPLY] canonical == current? {} (paths: {}), canonical resolved == current resolved? {}", canonical != current, canonical != current, same);
-            eprintln!("[APPLY] package.launcher bytes = {} bytes", bytes.len());
-
             if canonical != current
                 && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
             {
-                eprintln!("[APPLY] Adding canonical to launchers (different path)");
                 launchers.push((stage(&canonical, bytes)?, canonical.as_path(), bytes, false));
             }
-            eprintln!("[APPLY] Adding current to launchers (running=true)");
             launchers.push((stage(current, bytes)?, current, bytes, true));
             target = Some(&canonical);
         }
-        eprintln!("[APPLY] target = {:?}, launchers = {} entries", target.map(|p| p.display().to_string()), launchers.len());
 
         for (file, dest, bytes) in staged {
             journal.replace(&dest, file, bytes, false)?;
         }
         journal.retire_shaders(root, &package)?;
         for (file, dest, bytes, running) in launchers {
-            eprintln!("[APLAY] Replacing: dest={} running={}, bytes={}", dest.display(), running, bytes.len());
             journal.replace(dest, file, bytes, running)?;
         }
 
-        // Check binary state before launch
+        // Execve needs the execute bit on the replaced binary; staged temp
+        // files are 0o600 and the kernel refuses without it.
         if let Some(target) = target {
-            eprintln!("[APPLY] Pre-launch target state:");
-            eprintln!("[APPLY]   target.is_file() = {}", target.is_file());
-            eprintln!("[APPLY]   target.canonicalize() = {:?}", target.canonicalize());
-            if let Ok(metadata) = target.metadata() {
-                #[cfg(unix)]
-                let mode = metadata.permissions().mode() & 0o777;
-                #[cfg(windows)]
-                let mode = 0u32;
-                eprintln!("[APPLY]   target.permissions() = {:o}, len = {}", mode, metadata.len());
-                // Ensure execute permission on the target binary. Temp files
-                // created during staging use 0o600 which lacks the execute bit;
-                // on Linux the kernel's execve() fails with EACCES for files
-                // without it, even when the owner can read and write.
-                if ensure_execute(target).context("Fixing execute permission on target")? {
-                    eprintln!("[APPLY]   target.permissions fixed to {:o}", mode | 0o111);
-                }
-            }
-        }
-
-        if let Some(target) = target {
-            eprintln!("[APPLY] Calling launch(target)...");
+            ensure_execute(target).context("Fixing execute permission on target")?;
             launch(target)?;
-            eprintln!("[APPLY] launch() returned successfully");
-        } else {
-            eprintln!("[APPLY] target is None, skipping launch");
         }
         Ok(())
     })();

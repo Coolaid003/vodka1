@@ -1039,8 +1039,15 @@ test('Play: the first shader scan line is not shown as raw tool output', async (
 
 test('Updater: a failed download is not shown as a download in progress', async () => {
   // main.rs formats the context chain as "outer: cause" in its IPC reply.
-  const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
-  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading vodka-win64.zip'))
+  const src = read('../src-tauri/src/updater.rs')
+  assert.ok(/\.context\("Downloading SHA256SUMS\.txt"\)/.test(src), 'checksums download must keep the literal context')
+  // The archive asset is per-platform (release_asset), so the context is a
+  // format! over the asset name instead of a hardcoded asset literal.
+  const assetFn = /fn release_asset\(\) -> &'static str \{[\s\S]*?\n\}/.exec(src)?.[0] ?? ''
+  const assetNames = [...assetFn.matchAll(/=> "([^"]+)"/g)].map(match => match[1])
+  assert.ok(assetNames.includes('vodka-win64.zip'), 'release_asset lost the Windows asset')
+  assert.ok(src.includes('.with_context(|| format!("Downloading {asset}"))'), 'archive download must keep the per-asset context')
+  const contexts = ['Downloading SHA256SUMS.txt', ...assetNames.map(name => `Downloading ${name}`)]
   const cause = 'error sending request for url (https://example.invalid/file)'
   for (const code of languages) {
     await setLanguage(code, null)
