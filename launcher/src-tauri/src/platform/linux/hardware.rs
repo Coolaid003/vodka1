@@ -260,6 +260,8 @@ fn dual_card_machines_report_the_nvidia_adapter() {
         logical_cores: 1,
         os: String::new(),
         driver: None,
+        driver_version: None,
+        additional_adapters: vec![],
     };
     assert_eq!(
         describe(
@@ -292,6 +294,8 @@ fn dual_cards_without_nvidia_keep_the_vendor_unknown() {
         logical_cores: 1,
         os: String::new(),
         driver: None,
+        driver_version: None,
+        additional_adapters: vec![],
     };
     assert_eq!(describe(&mut h, t.path(), ""), 2);
     assert_eq!(h.vendor_id, None);
