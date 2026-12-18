@@ -50,6 +50,8 @@ pub(crate) fn f10_open() -> bool {
 }
 mod script;
 mod sdl;
+// The debug report is the only consumer of these measurements.
+#[cfg(feature = "diagnostics")]
 mod stats;
 
 /// The documented errors.
@@ -239,10 +241,12 @@ pub fn last_input() -> Option<LastInput> {
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
+#[cfg(feature = "diagnostics")]
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 /// Per host slot: by how much its packet number rose, since the last
 /// report (above [`HOST_PACKETS`]: the host's state changed more than once
 /// between two polls).
+#[cfg(feature = "diagnostics")]
 static HOST_PACKET_STEPS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
 
 /// Raw host diagnostics for either source. A packet can belong to a pad
@@ -263,8 +267,11 @@ impl Packets {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
-            HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-            HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            {
+                HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
+                HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
+            }
         }
         // A line per press and release, with the log's own time: beside
         // the kernel's time for the same event (`evtest` on the pad) it
@@ -1779,8 +1786,11 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
-        larp_gpu::on_every_report(stats::report);
-        larp_gpu::queue::on_present(stats::presented);
+        #[cfg(feature = "diagnostics")]
+        {
+            larp_gpu::on_every_report(stats::report);
+            larp_gpu::queue::on_present(stats::presented);
+        }
         let mut auto = AutoHid::default();
         let mut reports = Vec::new();
         hub.poll(&mut auto, &mut reports);
@@ -1842,11 +1852,17 @@ impl Hub {
         reports: &mut Vec<(u64, PadState)>,
         gameplay: impl FnOnce() -> bool,
     ) {
+        #[cfg(feature = "diagnostics")]
         stats::poll_begins();
+        // Keep the same timestamp origin as poll_begins, before the first host query.
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = LazyLock::force(&START);
         let mode = playstation::mode();
         let (mut pads, host_ids, ps_slots, keys, scripted, script_b) = {
+            #[cfg(feature = "diagnostics")]
             let asked = Instant::now();
             let mut source = lock(&self.source);
+            #[cfg(feature = "diagnostics")]
             let wait = asked.elapsed();
             let samples: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let pads = samples.map(|sample| sample.map(|(pad, _)| pad));
@@ -1854,8 +1870,10 @@ impl Hub {
             let ps_slots: [bool; PADS] = std::array::from_fn(|slot| source.pad_is_playstation(slot));
             let mut scripted = pads[0];
             let script_b = source.apply_script(&mut scripted);
+            #[cfg(feature = "diagnostics")]
             let typed = Instant::now();
             let keys = source.keys();
+            #[cfg(feature = "diagnostics")]
             stats::poll_host(wait, typed.elapsed());
             (pads, host_ids, ps_slots, keys, scripted, script_b)
         };
@@ -1885,6 +1903,7 @@ impl Hub {
                 tracing::debug!(?input, "input: a pad is in use, keyboard fallback disabled");
             }
         }
+        #[cfg(feature = "diagnostics")]
         stats::host_pads(&pads, now());
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
@@ -1908,6 +1927,7 @@ impl Hub {
             pad
         });
         let events = self.state().poll(&self.devices, pad, pad_pressed, keys);
+        #[cfg(feature = "diagnostics")]
         stats::polled();
         self.deliver(events);
     }
@@ -2002,6 +2022,7 @@ impl State {
             && (!was || slot.history.back().is_none_or(|r| r.value != value))
         {
             slot.sequence += 1;
+            #[cfg(feature = "diagnostics")]
             if matches!(value, Value::Pad(_)) {
                 stats::changed(index, slot.sequence, now);
             }
@@ -2119,6 +2140,7 @@ extern "system" fn add_ref(_: *const c_void) -> u32 {
 }
 
 extern "system" fn timestamp(_: This) -> u64 {
+    #[cfg(feature = "diagnostics")]
     stats::timestamp();
     now()
 }
@@ -2130,6 +2152,7 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    #[cfg(feature = "diagnostics")]
     stats::call(stats::Call::Current, hub.index(device));
     let mut state = hub.state();
     let newest = |i: usize| {
@@ -2156,6 +2179,7 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "input: current reading"
     );
+    #[cfg(feature = "diagnostics")]
     counted(&state, hub.index(device), found, true);
     let seen = found.and_then(|reading| match reading.value {
         Value::Pad(pad) => Some(pad),
@@ -2194,6 +2218,7 @@ fn only_a_successful_current_pad_read_consumes_a_tap() {
 }
 
 /// Counts what a reading call on `device` answers (`stats`).
+#[cfg(feature = "diagnostics")]
 fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: bool) {
     match found {
         Some(r) if matches!(r.value, Value::Pad(_)) => {
@@ -2222,12 +2247,15 @@ fn relative(
     let hub = hub(this);
     // SAFETY: a reading we handed out and the title still holds.
     let reference = unsafe { &*reference };
-    let call = if forward {
-        stats::Call::Next
-    } else {
-        stats::Call::Previous
-    };
-    stats::call(call, hub.index(reference.device));
+    #[cfg(feature = "diagnostics")]
+    {
+        let call = if forward {
+            stats::Call::Next
+        } else {
+            stats::Call::Previous
+        };
+        stats::call(call, hub.index(reference.device));
+    }
     // shortcut: with no device given only the reference's device is walked,
     // not every device's readings in time order; the title walks
     // only keyboard readings (one device) and the current pad's previous one.
@@ -2243,6 +2271,7 @@ fn relative(
         .front()
         .is_none_or(|oldest| reference.sequence < oldest.sequence)
     {
+        #[cfg(feature = "diagnostics")]
         stats::failed(Some(index), true);
         return fail(out, REFERENCE_TOO_OLD);
     }
@@ -2259,6 +2288,7 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
+    #[cfg(feature = "diagnostics")]
     counted(&state, Some(index), found, false);
     hand(out, found)
 }
@@ -2288,6 +2318,7 @@ extern "system" fn temporal_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
+    #[cfg(feature = "diagnostics")]
     stats::call(stats::Call::Temporal, hub.index(device));
     let Some(index) = hub.index(device) else {
         return fail(out, E_INVALIDARG);
@@ -2295,6 +2326,7 @@ extern "system" fn temporal_reading(
     let state = hub.state();
     let history = &state.slots[index].history;
     let found = history.iter().rev().find(|r| r.timestamp <= time);
+    #[cfg(feature = "diagnostics")]
     counted(&state, Some(index), found, false);
     hand(out, found)
 }
@@ -2532,9 +2564,11 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // the rumble thread, which sets the newest on the host. The title calls
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
+    #[cfg(feature = "diagnostics")]
     let asked = Instant::now();
     let wanted = feedback.motors(speed(low), speed(high));
     device.hub().rumble.store(wanted.0, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
     stats::rumble(asked.elapsed());
 }
 
@@ -2680,7 +2714,9 @@ pub(crate) fn module() -> HleModule {
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 mod host {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    #[cfg(feature = "diagnostics")]
+    use std::time::Instant;
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -2716,9 +2752,11 @@ mod host {
                 continue;
             }
             let mut state = XINPUT_STATE::default();
+            #[cfg(feature = "diagnostics")]
             let asked = Instant::now();
             // SAFETY: room for the state.
             let found = unsafe { XInputGetState(slot as u32, &mut state) } == 0;
+            #[cfg(feature = "diagnostics")]
             stats::get_state(asked.elapsed(), false);
             connected.store(found, Ordering::Relaxed);
         }
@@ -2787,9 +2825,11 @@ mod host {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
+            #[cfg(feature = "diagnostics")]
             let asked = Instant::now();
             // SAFETY: room for the state.
             let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
+            #[cfg(feature = "diagnostics")]
             stats::get_state(asked.elapsed(), !failed);
             if failed {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
@@ -2819,9 +2859,11 @@ mod host {
                     wLeftMotorSpeed: low,
                     wRightMotorSpeed: high,
                 };
+                #[cfg(feature = "diagnostics")]
                 let asked = Instant::now();
                 // SAFETY: a valid vibration; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &speeds) };
+                #[cfg(feature = "diagnostics")]
                 stats::set_state(asked.elapsed());
             })
         }
@@ -2951,4 +2993,73 @@ mod sdl_switch_tests {
             assert!(sdl_allowed(on), "{on:?} skips SDL");
         }
     }
+}
+
+// Run alone in the release test binary. No device polling, rendering or I/O.
+#[test]
+#[ignore = "manual timing of current_reading and release"]
+fn benchmark_current_reading() {
+    use std::hint::black_box;
+
+    struct Synthetic;
+    impl Source for Synthetic {
+        fn pad(&mut self, _: usize) -> Option<(PadState, u32)> {
+            unreachable!("no host polling")
+        }
+
+        fn keys(&mut self) -> Vec<KeyState> {
+            unreachable!("no host polling")
+        }
+
+        fn rumbler(&self) -> Rumbler {
+            Box::new(|_, _| unreachable!("no host rumble"))
+        }
+    }
+
+    // Install one held press through the real history and taps code. Hub::new
+    // leaves the state private and starts neither the poll nor rumble thread.
+    let hub = Hub::new(Box::new(Synthetic));
+    let press = PadState { buttons: A, ..PadState::default() };
+    {
+        let mut state = hub.state();
+        let at = now();
+        let held = state.taps.poll(press, true, at);
+        state.update(&hub.devices, PAD, Some(Value::Pad(held)), at, &mut Vec::new());
+    }
+    let this: This = &hub.object;
+    let pad: *const Device = &hub.devices[PAD];
+    let mut out = std::ptr::null();
+    assert_eq!(current_reading(this, GAMEPAD_KIND, pad, &mut out), S_OK);
+    assert!(!out.is_null());
+    assert!(matches!(reading(out.cast()).value, Value::Pad(p) if p == press));
+    assert_eq!(reading_release(out.cast()), 1);
+
+    // current_reading calls hand, which gives the caller one new reference.
+    // Each release leaves just the history's reference. Reuse one reading so
+    // the baseline's change history stays bounded without a Present thread.
+    let run = |count: usize| {
+        for _ in 0..count {
+            let mut out = std::ptr::null();
+            let hr = current_reading(black_box(this), GAMEPAD_KIND, black_box(pad), &mut out);
+            assert_eq!(black_box(hr), S_OK);
+            assert!(!out.is_null());
+            assert_eq!(reading_release(black_box(out).cast()), 1);
+        }
+    };
+    const READS: usize = 1_000_000;
+    run(50_000);
+    let mut samples = [0.0_f64; 7];
+    for sample in &mut samples {
+        let start = Instant::now();
+        run(READS);
+        *sample = start.elapsed().as_secs_f64() * 1e9 / READS as f64;
+    }
+    for (i, sample) in samples.iter().enumerate() {
+        println!("current_reading run={} reads={READS} ns_per_read={sample:.3}", i + 1);
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    println!(
+        "current_reading diagnostics={} median_ns={:.3} min_ns={:.3} max_ns={:.3}",
+        cfg!(feature = "diagnostics"), samples[3], samples[0], samples[6]
+    );
 }
