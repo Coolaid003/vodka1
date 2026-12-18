@@ -181,6 +181,9 @@ fn pipeline_keys() {
         "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
     );
     // Identical keys still miss if the host bucket or payload format moves.
+    // Re-pinned by the VODKA_HOST_HASH change: the host-hash override lives
+    // in the blob directory selection this section covers. Cache-key inputs
+    // are unchanged; existing caches re-warm once into the host subfolder.
     pin(
         "pipeline blob directory and payload",
         [
@@ -191,7 +194,7 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "0af125fb98b42d965e4e7427b96200c86e956c9f0036185c5c54a62b836a6b78",
     );
 }
 
