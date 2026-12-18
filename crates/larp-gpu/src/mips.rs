@@ -2718,14 +2718,18 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
+fn parse_kept_cap(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()?.checked_mul(1 << 20)
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
         std::env::var("LARP_KEPT_MIPS_MB")
             .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .and_then(|mb| mb.checked_shl(20))
+            .as_deref()
+            .and_then(parse_kept_cap)
     })
 }
 
@@ -5047,6 +5051,24 @@ mod kept_limit_tests {
         let over = scan(f.target() + 1, false).unwrap();
         assert!(over);
         assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+    }
+
+    #[test]
+    fn mip_cap_rejects_overflow_and_keeps_zero_as_an_override() {
+        use super::parse_kept_cap;
+
+        let max = u64::MAX >> 20;
+        assert_eq!(parse_kept_cap("0"), Some(0));
+        assert_eq!(parse_kept_cap(" 1 "), Some(1 << 20));
+        assert_eq!(parse_kept_cap(&max.to_string()), Some(max << 20));
+        for bad in [max + 1, max + 2, u64::MAX] {
+            let cap = parse_kept_cap(&bad.to_string());
+            assert_eq!(cap, None);
+            assert_eq!(kept_limit(7680 << 20, cap), 320 << 20);
+        }
+        for bad in ["", "-1", "abc", "18446744073709551616"] {
+            assert_eq!(parse_kept_cap(bad), None);
+        }
     }
 
     #[test]
