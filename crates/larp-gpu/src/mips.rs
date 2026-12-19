@@ -2973,6 +2973,20 @@ fn try_trim(mips: &RwLock<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
     true
 }
 
+/// Opportunistic trim called by `cardmem::WddmSpillGuard` when sustained WDDM
+/// over-budget pressure is detected. Never blocks a storage worker.
+pub(crate) fn trim_if_needed() {
+    let mut guard = match MIPS.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if let Some(m) = guard.as_mut() {
+        m.store.trim();
+        sync_kept_bytes(m);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compaction. (LarpCity PR #5691.)
 //

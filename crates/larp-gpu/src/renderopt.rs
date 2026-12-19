@@ -15,8 +15,9 @@ pub(crate) fn release_held() -> bool {
 }
 
 // Streaming bursts can touch several thousand descriptors in one drain.
-// Allocate the padded locks directly on the heap (256 KiB at most).
-const STRIPES: usize = 4096;
+// Allocate the padded locks directly on the heap (1 MiB at most; 4x fewer
+// hash collisions than 4096 stripes during dense city streaming).
+const STRIPES: usize = 16384;
 
 #[inline]
 fn stripe_at(index: u32, len: usize) -> usize {

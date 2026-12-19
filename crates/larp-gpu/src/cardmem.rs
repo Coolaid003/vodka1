@@ -555,6 +555,96 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
     if next_budget.is_some_and(|next| next > budget) { space } else { refused }
 }
 
+/// WDDM spill guard for mid-VRAM GPUs (7-17 GiB dedicated, e.g. 8/10/12/16 GB
+/// cards): when live usage stays above the OS DXGI budget for
+/// [`SPILL_SUSTAINED_LOOKS`] consecutive frames, log a single warning and
+/// proactively trim non-required caches before WDDM pages textures over PCIe.
+/// Adapted from larp-more-better (`WddmSpillGuard`).
+const SPILL_GUARD_MIN_DEDICATED: u64 = 7 << 30;
+const SPILL_GUARD_MAX_DEDICATED: u64 = 17 << 30;
+const SPILL_SUSTAINED_LOOKS: u32 = 12;
+const SPILL_TRIM_COOLDOWN_LOOKS: u32 = 30;
+
+#[inline]
+const fn spill_guard_eligible(dedicated: u64) -> bool {
+    dedicated >= SPILL_GUARD_MIN_DEDICATED && dedicated <= SPILL_GUARD_MAX_DEDICATED
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct WddmSpillAction {
+    warn: bool,
+    trim: bool,
+    sustained: u32,
+}
+
+#[derive(Default)]
+struct WddmSpillGuard {
+    over_streak: u32,
+    cooldown: u32,
+    warned: bool,
+}
+
+impl WddmSpillGuard {
+    const fn new() -> Self {
+        Self { over_streak: 0, cooldown: 0, warned: false }
+    }
+
+    fn observe(&mut self, dedicated: u64, figures: Figures) -> WddmSpillAction {
+        if !spill_guard_eligible(dedicated) {
+            self.over_streak = 0;
+            return WddmSpillAction::default();
+        }
+        if figures.system > 0 && figures.used > figures.system {
+            self.over_streak = self.over_streak.saturating_add(1);
+            if self.over_streak >= SPILL_SUSTAINED_LOOKS {
+                let warn = !self.warned;
+                self.warned = true;
+                let trim = self.cooldown == 0;
+                if trim {
+                    self.cooldown = SPILL_TRIM_COOLDOWN_LOOKS;
+                } else {
+                    self.cooldown -= 1;
+                }
+                return WddmSpillAction { warn, trim, sustained: self.over_streak };
+            }
+        } else {
+            self.over_streak = 0;
+            self.cooldown = self.cooldown.saturating_sub(1);
+        }
+        WddmSpillAction { warn: false, trim: false, sustained: self.over_streak }
+    }
+}
+
+static WDDM_SPILL_GUARD: Mutex<WddmSpillGuard> = Mutex::new(WddmSpillGuard::new());
+
+fn check_wddm_spill_guard(figures: Option<Figures>) {
+    let Some(figures) = figures else { return };
+    let dedicated = crate::host::host().map_or(0, |h| h.adapter_memory());
+    if !spill_guard_eligible(dedicated) {
+        return;
+    }
+    let action = WDDM_SPILL_GUARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(dedicated, figures);
+    if action.warn {
+        tracing::warn!(
+            used_mb = figures.used >> 20,
+            budget_mb = figures.system >> 20,
+            dedicated_mb = dedicated >> 20,
+            sustained_looks = action.sustained,
+            "WDDM VRAM budget exceeded; trimming non-required caches (consider lowering RT/GI/streaming settings)"
+        );
+    }
+    if action.trim {
+        crate::mips::trim_if_needed();
+        crate::heaps::trim_idle_card_spare();
+        crate::ownedslab::sweep();
+        crate::rt::trim_live_tables();
+        crate::detile_gpu::trim_idle();
+    }
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -602,7 +692,10 @@ pub(crate) fn pressure_tick(frame: u64) {
         drop(g);
         interval.world.publish();
         summary(level, used, budget, refused, f, interval);
+    } else {
+        drop(g);
     }
+    check_wddm_spill_guard(card);
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
@@ -1816,5 +1909,46 @@ mod tests {
         assert_eq!(p.bounces, 1);
         assert!(run(&mut p, PRESSED, 10_000).is_empty());
         assert_eq!(p.bounces, 1);
+    }
+
+    #[test]
+    fn wddm_spill_guard_warns_once_and_cools_down_on_mid_vram_cards() {
+        let mut guard = WddmSpillGuard::new();
+        let mut excluded = WddmSpillGuard::new();
+        let over = Figures { budget: 11 << 30, system: 11 << 30, used: (11 << 30) + (256 << 20) };
+        let under = Figures { budget: 11 << 30, system: 11 << 30, used: 10 << 30 };
+        let card_12gb = 12 << 30;
+        let card_24gb = 24 << 30;
+
+        // 24 GB card is outside [7, 17] GiB eligibility.
+        for _ in 0..(SPILL_SUSTAINED_LOOKS + 5) {
+            assert_eq!(excluded.observe(card_24gb, over), WddmSpillAction::default());
+        }
+
+        // First SPILL_SUSTAINED_LOOKS - 1 looks accumulate streak without trimming.
+        for i in 1..SPILL_SUSTAINED_LOOKS {
+            let a = guard.observe(card_12gb, over);
+            assert_eq!(a, WddmSpillAction { warn: false, trim: false, sustained: i });
+        }
+
+        // Reaching SPILL_SUSTAINED_LOOKS warns once and requests trim.
+        let trigger = guard.observe(card_12gb, over);
+        assert_eq!(trigger, WddmSpillAction { warn: true, trim: true, sustained: SPILL_SUSTAINED_LOOKS });
+
+        // Cooldown prevents spamming trims while still over budget.
+        for _ in 0..SPILL_TRIM_COOLDOWN_LOOKS {
+            let a = guard.observe(card_12gb, over);
+            assert!(!a.warn);
+            assert!(!a.trim);
+        }
+
+        // After cooldown expires, trim fires again without re-warning.
+        let again = guard.observe(card_12gb, over);
+        assert!(!again.warn);
+        assert!(again.trim);
+
+        // Dropping back under budget resets streak.
+        let calm = guard.observe(card_12gb, under);
+        assert_eq!(calm, WddmSpillAction { warn: false, trim: false, sustained: 0 });
     }
 }
