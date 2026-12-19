@@ -152,6 +152,10 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// Of such a copy: placed in a slab on pages, its buffer
+    /// `crate::ownedslab::grain` of `len` and not `len` on 64 KiB
+    /// ([`Shadow::owned_width`]).
+    tight: bool,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -2560,7 +2564,10 @@ impl Shadow {
     }
 
     fn copy_width(&self) -> u64 {
-        self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |s| s.0)
+        self.direct_slab.as_ref().map_or_else(
+            || if self.tight { crate::ownedslab::grain(self.len) } else { self.len.next_multiple_of(1 << 16) },
+            |s| s.0,
+        )
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2781,6 +2788,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            tight: false,
             taken: false,
             pieces: false,
             fed: false,
@@ -2871,9 +2879,12 @@ impl Shadow {
         } else {
             // Keep alias placements ahead of ownedslab and committed buffers.
             let mut slab = None;
+            let mut tight = false;
             let pooled = pooled.or_else(|| {
-                let (buffer, placed) = crate::ownedslab::owned_buffer(size)?;
+                let grain = crate::ownedslab::grain(len);
+                let (buffer, placed) = crate::ownedslab::owned_buffer(grain)?;
                 slab = Some(placed);
+                tight = grain != size;
                 Some(buffer)
             });
             let buffer = match pooled {
@@ -2885,6 +2896,7 @@ impl Shadow {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Self::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
             shadow.slab = slab;
+            shadow.tight = tight;
             shadow
         };
         *shadow.watched.get_mut() = NOT_WATCHED;
@@ -3075,7 +3087,7 @@ impl Shadow {
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
-    /// object's padded size, made zeroed, optionally CPU-mapped; counted
+    /// object's padded size (or on pages in a slab where the host places so), made zeroed, optionally CPU-mapped; counted
     /// apart from the copies of memory the GPU owns.
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
@@ -3098,10 +3110,15 @@ impl Shadow {
             } else {
                 None
             };
+            let grain = crate::ownedslab::grain(len);
+            let mut tight = false;
             let (buffer, object_direct, slab) = match direct {
                 Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-                None => match crate::ownedslab::shadow_buffer(size, false) {
-                    Some((buffer, placed)) => (buffer, None, Some(placed)),
+                None => match crate::ownedslab::shadow_buffer(grain, false) {
+                    Some((buffer, placed)) => {
+                        tight = grain != size;
+                        (buffer, None, Some(placed))
+                    }
                     None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
                 },
             };
@@ -3111,6 +3128,7 @@ impl Shadow {
             let mut shadow = Self::new_with_tracking(buffer, std::ptr::null_mut(), gpu, start, len, false);
             shadow.object_direct = object_direct;
             shadow.slab = slab;
+            shadow.tight = tight;
             shadow
         };
         *shadow.watched.get_mut() = NOT_WATCHED;

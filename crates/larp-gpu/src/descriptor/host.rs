@@ -4158,9 +4158,11 @@ fn buffer_view_ok(
 /// host refuses one (and the slot was left null: every read of it zero). A
 /// view with no element inside keeps its count (and is refused).
 /// Bytes a typed buffer view reaches past the last element the title gave
-/// it, bounded by the copy's allocation including any direct slab padding.
-/// larp #5522 fixes stale fog/cloud tiles in open sky.
+/// it, bounded by the copy's allocation including any direct slab padding
+/// (owned copies are whole 64 KiB, or keep `crate::ownedslab::VIEW_ROOM`;
+/// larp #5522 fixes stale fog/cloud tiles in open sky).
 pub(crate) const VIEW_SLACK: u64 = 4096;
+const _: () = assert!(VIEW_SLACK <= crate::ownedslab::VIEW_ROOM);
 
 /// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
 fn with_slack(count: u32, element: u64) -> u32 {
