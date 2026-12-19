@@ -29,6 +29,7 @@ use crate::platform::LaunchContext;
 pub(crate) use environment::dry_check;
 #[cfg(windows)]
 pub(crate) use environment::is_managed_larp_env;
+pub(crate) use environment::LAUNCH_RT;
 use environment::*;
 mod evidence;
 use evidence::*;
@@ -36,6 +37,8 @@ mod output;
 pub(crate) use output::Output;
 use output::read_lines;
 mod plan;
+#[cfg(windows)]
+pub(crate) use plan::export_playtest_plan;
 use plan::*;
 mod preparation;
 use preparation::*;

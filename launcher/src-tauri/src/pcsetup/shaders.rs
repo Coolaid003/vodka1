@@ -149,12 +149,15 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     {
         let missing = audit.missing.len();
         let names = audit.missing.into_iter().collect::<Vec<_>>().join(", ");
+        // @HombaGay420 (#3806): identify the pack scanned for the selected runtime.
         return Check::new(
             "shaders",
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching VODKA release. Missing files: {names}"
+                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
+                 restore it from the matching VODKA release, or select the vodka.exe of the new release in Settings → Launcher → Folders → VODKA core. Missing files: {names}",
+                dir.display()
             ),
         );
     }
@@ -216,12 +219,14 @@ mod tests {
             assert_eq!(check.status, Status::Warn);
             assert!(check.detail.contains("1 missing") && check.fix.is_none());
             assert!(check.detail.contains(name.as_str()));
+            // #3799: name the scanned folder, which follows the selected vodka.exe.
+            assert!(check.detail.contains(&dir.display().to_string()), "{}", check.detail);
             fs::write(dir.join(name), b"fixture").unwrap();
         }
     }
 
     #[test]
-    fn bundled_warning_lists_only_files_still_missing_after_sidecar_repair() {
+    fn bundled_warning_lists_missing_files_and_why_none_were_restored() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir(&dir).unwrap();
@@ -230,16 +235,20 @@ mod tests {
         let stem = "2dc364df5d3278b8.compute.";
         fs::write(dir.join(format!("{stem}dxil")), b"fixture").unwrap();
 
+        // No identifiable runtime and a partial pack: nothing is written.
         let check = crate::pcsetup::check_shader_replace(&config, temp.path());
         assert_eq!(check.status, Status::Warn);
         assert!(check.fix.is_none());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let missing: Vec<_> = RELEASE_SHADERS
             .iter()
             .copied()
             .filter(|name| !dir.join(name).is_file())
             .collect();
-        assert!(!missing.iter().any(|name| name.starts_with(stem)));
-        assert!(check.detail.ends_with(&format!("Missing files: {}", missing.join(", "))));
+        assert!(missing.iter().any(|name| name.starts_with(stem)));
+        let listed = format!("Missing files: {}.", missing.join(", "));
+        assert!(check.detail.contains(&listed), "{}", check.detail);
+        assert!(check.detail.contains("were not restored"), "{}", check.detail);
     }
 
     #[test]
