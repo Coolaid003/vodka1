@@ -19912,6 +19912,237 @@ pub(super) mod int_image_load_tests {
             }
             assert_eq!(polarities, [true, true]);
         }
+
+        /// A DXIL function's control flow as its bitcode records it: each
+        /// block's successors, the blocks that return, and the blocks that
+        /// call one function.
+        #[derive(Debug)]
+        struct Flow {
+            succ: Vec<Vec<usize>>,
+            returns: Vec<usize>,
+            calls: Vec<usize>,
+        }
+
+        impl Flow {
+            /// The blocks reached from the entry without entering any of `avoid`.
+            fn reached(&self, avoid: &[usize]) -> Vec<bool> {
+                let mut seen = vec![false; self.succ.len()];
+                if avoid.contains(&0) {
+                    return seen;
+                }
+                let mut stack = vec![0];
+                seen[0] = true;
+                while let Some(b) = stack.pop() {
+                    for &s in &self.succ[b] {
+                        if !avoid.contains(&s) && !std::mem::replace(&mut seen[s], true) {
+                            stack.push(s);
+                        }
+                    }
+                }
+                seen
+            }
+
+            /// Whether block `b` reaches itself again.
+            fn in_loop(&self, b: usize) -> bool {
+                let mut seen = vec![false; self.succ.len()];
+                let mut stack = self.succ[b].clone();
+                while let Some(n) = stack.pop() {
+                    if n == b {
+                        return true;
+                    }
+                    if !std::mem::replace(&mut seen[n], true) {
+                        stack.extend(&self.succ[n]);
+                    }
+                }
+                false
+            }
+        }
+
+        /// The flow of the one defined function, with the blocks calling `callee`.
+        /// Value ids are counted as LLVM 3.7 numbers them, so that a call's
+        /// relative callee operand names its function; void calls take no id.
+        fn flow(dxil: &[u8], callee: &str) -> Flow {
+            let mut f = Flow {
+                succ: Vec::new(),
+                returns: Vec::new(),
+                calls: Vec::new(),
+            };
+            let (mut types, mut void, mut void_fns) = (0, None, std::collections::HashSet::new());
+            let (mut id, mut declared, mut target, mut sites) = (0, None, None, Vec::new());
+            dxil_records(dxil, |section, code, ops| match (section, code) {
+                // NUMENTRY and STRUCT_NAME define no type.
+                (17, 1 | 19) => {}
+                (17, _) => {
+                    if code == 2 {
+                        void = Some(types);
+                    }
+                    if code == 21 && Some(ops[1]) == void {
+                        void_fns.insert(types);
+                    }
+                    types += 1;
+                }
+                (8, 7 | 8) => id += 1,
+                (11, 1) => {}
+                (11, _) => id += 1,
+                (14, 1) if ops[1..].iter().map(|&c| c as u8).eq(callee.bytes()) => {
+                    target = Some(ops[0])
+                }
+                (12, 1) => declared = Some(ops[0] as usize),
+                (12, 10) => {
+                    f.returns.push(f.succ.len());
+                    f.succ.push(Vec::new());
+                }
+                // br: [bb] or [true bb, false bb, condition]
+                (12, 11) => f.succ.push(
+                    ops[..ops.len().min(2)]
+                        .iter()
+                        .map(|&t| t as usize)
+                        .collect(),
+                ),
+                (12, 12 | 15 | 31) => panic!("unexpected terminator {code}"),
+                (12, 34) => {
+                    assert_ne!(
+                        ops[1] & 1 << 15,
+                        0,
+                        "call without its explicit function type"
+                    );
+                    sites.push((f.succ.len(), id - ops[3]));
+                    if !void_fns.contains(&ops[2]) {
+                        id += 1;
+                    }
+                }
+                // store, fence
+                (12, 44 | 36) => {}
+                (12, _) => id += 1,
+                _ => {}
+            });
+            assert_eq!(declared, Some(f.succ.len()), "every declared block decoded");
+            let target = target.unwrap_or_else(|| panic!("{callee} not declared"));
+            f.calls = sites
+                .into_iter()
+                .filter(|&(_, c)| c == target)
+                .map(|(b, _)| b)
+                .collect();
+            f
+        }
+
+        // `fixture`'s counted loop (its counter scalar: a mesh program cannot
+        // take `v_readlane_b32`), then the console's count request as a mesh
+        // program sends it: m0 = vertices | primitives << 12 made after the
+        // loop, `s_sendmsg` 9 (GS_ALLOC_REQ) behind a branch. The request's
+        // dominator is the loop's exit block, so with `LARP_MESH_EXACT=1` the
+        // count call goes there, after the loop (`meshexact::plan`).
+        fn mesh_fixture() -> NativeProgram {
+            // v_readfirstlane_b32 s4, v5 (the group input); s_mov_b32 s2, s4
+            let mut words = vec![vop1(0x002, 4, 256 + 5), s_mov_b32(2, 4)];
+            let header = words.len();
+            words.push(0x8002_0402); // s_add_u32 s2, s2, s4
+            words.push(s_cmp_eq_u32(2, 128));
+            words.push(s_cbranch_scc0(1));
+            words.push(0xbf82_0000 | ((header as i16 - words.len() as i16 - 1) as u16 as u32));
+            words.extend_from_slice(&[
+                s_mov_b32(6, 128 + 3),
+                s_mov_b32(7, 128 + 1),
+                0x8f07_8c07,       // s_lshl_b32 s7, s7, 12
+                0x8806_0706,       // s_or_b32 s6, s6, s7
+                s_mov_b32(124, 6), // m0
+                s_cmp_eq_u32(4, 128),
+                s_cbranch_scc0(1),
+                0xbf90_0009, // s_sendmsg 9
+                S_ENDPGM,
+            ]);
+            NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 8,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 3,
+                    max_primitives: 1,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            }
+        }
+
+        // As `emit_with_limits`, with the group stride a mesh program has (a
+        // stride of 0 would fold the loop's counter to a constant).
+        fn lower_mesh(native: &NativeProgram, limit: u32) -> super::super::Lowered {
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, native).expect("io::raise");
+            super::super::lower_with_limits(
+                &super::super::Parts {
+                    native,
+                    p: &p,
+                    st: &st,
+                    io: &stage_io,
+                    res: &res,
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
+                    prims: Vec::new(),
+                    mesh_stride: 32,
+                },
+                limit,
+                false,
+            )
+            .expect("lower")
+        }
+
+        #[test]
+        fn a_mesh_lane_stopped_at_the_limit_still_sets_the_output_counts() {
+            use crate::emit::meshexact::{MeshExact, with_mode};
+            let facts = TranslatorFacts {
+                loop_exit: false,
+                ..Default::default()
+            };
+            let lowered = with_facts(facts, || {
+                with_mode(MeshExact::Live, || lower_mesh(&mesh_fixture(), 3))
+            });
+            assert_eq!(lowered.mesh_class, Some("exact"));
+            let f = flow(&lowered.dxil, "dx.op.setMeshOutputCounts");
+            let &[call] = &f.calls[..] else {
+                panic!("not one setMeshOutputCounts: {f:?}")
+            };
+            // The call is after the loop: off it, and no path from the entry
+            // reaches it around the loop (so not in the entry block either).
+            let looped: Vec<usize> = (0..f.succ.len()).filter(|&b| f.in_loop(b)).collect();
+            assert!(!looped.is_empty() && !f.in_loop(call), "{f:?}");
+            assert!(
+                !f.reached(&looped)[call],
+                "setMeshOutputCounts in block {call} is not after the loop: {f:?}"
+            );
+            let missed: Vec<usize> = f
+                .returns
+                .iter()
+                .copied()
+                .filter(|&r| f.reached(&[call])[r])
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "returns {missed:?} reachable without setMeshOutputCounts in block {call}: {f:?}"
+            );
+
+            // Control: compute keeps its separate abort return, which skips the
+            // program's store.
+            let native = fixture(false, false);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let dxil = with_facts(facts, || emit_with_limits(&native, &p, 3, false));
+            let f = flow(&dxil, "dx.op.rawBufferStore.i32");
+            let shaped = std::env::var("LARP_LOOP_SHAPE").is_ok_and(|v| v.trim() == "1");
+            assert_eq!(f.returns.len(), if shaped { 1 } else { 2 }, "{f:?}");
+            assert!(
+                !f.calls.is_empty() && f.returns.iter().any(|&r| f.reached(&f.calls)[r]),
+                "{f:?}"
+            );
+        }
     }
 
     // Evaluate the straight-line lane-number fixture up to its first
