@@ -854,13 +854,14 @@ impl Look {
         });
         // Keep the configured floor through loading and pauses. Only stack
         // reserves for live features, reading published state under LOOK.
+        let upscaler = room_upscaler(upscaler_on(), crate::xefg::presents(), *RESERVE);
         let cap = if RESERVE.is_some() {
-            copy_placement_cap(f.budget, upscaler_on(), 0, *RESERVE)
+            copy_placement_cap(f.budget, upscaler, 0, *RESERVE)
         } else {
             let rr = crate::dlss::rr_resident();
             let fg = crate::dlssfg::reserved_generated_each().max(crate::xefg::reserved_generated_each());
             let features = feature_reserve_bytes(rr, crate::dlss::nr::reserve_active(), fg, crate::framewarp::reserve_active());
-            copy_placement_cap(f.budget, upscaler_on() || crate::xefg::presents(), features, None)
+            copy_placement_cap(f.budget, upscaler, features, None)
         };
         let slabs = crate::ownedslab::reserved().saturating_sub(self.slabs);
         cap.saturating_sub(f.used).saturating_sub(self.placed).saturating_sub(slabs)
@@ -940,10 +941,24 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
-/// Whether Ray Reconstruction or frame generation is on, so takes card
-/// memory of its own ([`placement_cap`]).
+/// Whether the copy admission counts an upscaler. Ray Reconstruction and the
+/// layer's own frame generation (DLSS-G or FSR FG, wanted or running) always
+/// count. XeSS counts only while its swap chain presents, and an explicit
+/// `LARP_COPY_ADMIT_RESERVE_MB=0` keeps it out of the legacy placement cap
+/// too, so asking for XeSS never arms the reserve when it did not start.
+fn room_upscaler(layer_fg: bool, xefg_presents: bool, reserve_mb: Option<u64>) -> bool {
+    layer_fg || (reserve_mb != Some(0) && xefg_presents)
+}
+
+/// Whether Ray Reconstruction or the layer's own frame generation (DLSS-G or
+/// FSR FG, wanted or running) is on, so takes card memory of its own
+/// ([`placement_cap`]). XeSS frame generation is deliberately not here: it
+/// counts only through [`room_upscaler`] once its swap chain presents.
 fn upscaler_on() -> bool {
-    crate::rr::ready() || crate::dlssfg::generated_each() > 0
+    crate::rr::ready()
+        || crate::dlssfg::generated_each() > 0
+        || crate::dlssfg::dlss_wanted()
+        || crate::dlssfg::fsr_wanted()
 }
 
 /// Start checking for stranded texture memory once sampled use passes the
@@ -1220,6 +1235,45 @@ mod tests {
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
         assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, true, 0, Some(0)), upscaled);
         assert_eq!(copy_placement_cap(EIGHT_GB_BUDGET, false, 0, Some(0)), plain);
+    }
+
+    #[test]
+    fn xess_fg_does_not_count_as_an_upscaler_for_admission() {
+        // XeSS counts only while its swap chain presents, and the explicit
+        // reserve=0 escape hatch keeps excluding it.
+        assert!(!room_upscaler(false, false, None), "asked XeSS that never presents");
+        assert!(!room_upscaler(false, false, Some(0)), "asked XeSS with reserve 0");
+        assert!(!room_upscaler(false, true, Some(0)), "LARP_COPY_ADMIT_RESERVE_MB=0 excludes presenting XeSS");
+        assert!(room_upscaler(false, true, None), "presenting XeSS keeps the reserve unless set to 0");
+        assert!(room_upscaler(false, true, Some(128)), "explicit reserve keeps presenting XeSS");
+        assert!(room_upscaler(true, false, Some(0)), "RR/DLSS-G/FSR still count at reserve 0");
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::dlssfg::ask_generator(None);
+                crate::dlssfg::ask(0);
+            }
+        }
+        let _restore = Restore;
+        crate::dlssfg::ask_generator(Some(3));
+        crate::dlssfg::ask(1);
+        assert!(crate::dlssfg::xess_asked(), "XeSS FG requested");
+        assert!(!crate::dlssfg::dlss_wanted(), "XeSS request is not DLSS-G");
+        assert!(!crate::dlssfg::fsr_wanted(), "XeSS request is not FSR FG");
+        assert!(!upscaler_on(), "asking for XeSS FG must not make upscaler_on() true");
+
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
+        assert_eq!(
+            compaction_threshold(f),
+            compaction_threshold_for(f, false),
+            "asking for XeSS FG must not arm compaction"
+        );
+        // With reserve 0 and XeSS presenting, admission keeps the legacy cap.
+        assert_eq!(
+            copy_placement_cap(EIGHT_GB_BUDGET, room_upscaler(upscaler_on(), true, Some(0)), 0, Some(0)),
+            placement_cap(EIGHT_GB_BUDGET, false)
+        );
     }
 
     #[test]

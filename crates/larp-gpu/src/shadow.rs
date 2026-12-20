@@ -304,6 +304,27 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// Lower card-copy cap on < 10 GiB GPUs (e.g. 8 GB cards) to leave more
+/// dedicated VRAM headroom for textures and frame generation.
+const TIGHT_CARD_MOST: u64 = 768 << 20;
+
+/// Cards whose reported budget is under 10 GiB (e.g. 8 GB cards) use the
+/// tighter copy caps. Deliberately explicit, not tied to
+/// `cardmem::SHARE_UNDER`: raising that sharing threshold (e.g. to 12 GiB)
+/// must not apply the 8 GB caps to a 12 GB card.
+const TIGHT_VRAM_UNDER: u64 = 10 << 30;
+
+fn tight_vram(budget: u64) -> bool {
+    budget != 0 && budget < TIGHT_VRAM_UNDER
+}
+
+fn current_budget() -> u64 {
+    crate::cardmem::figures().map_or(0, |f| f.budget)
+}
+
+fn card_copy_cap(budget: u64) -> u64 {
+    if tight_vram(budget) { TIGHT_CARD_MOST } else { CARD_MOST }
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -399,7 +420,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_copy_cap(current_budget()));
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -448,6 +469,13 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Lower mapped-window cap on < 10 GiB GPUs so 4 MiB loose windows do not
+/// hoard dedicated ReBAR VRAM ahead of streamed textures and ray tracing.
+const TIGHT_WINDOW_MAPPED_MOST: u64 = 256 << 20;
+
+fn window_mapped_cap(budget: u64) -> u64 {
+    if tight_vram(budget) { TIGHT_WINDOW_MAPPED_MOST } else { WINDOW_MAPPED_MOST }
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -511,7 +539,7 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_cap(current_budget()) {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -2275,6 +2303,15 @@ pub(crate) fn window_use() -> [u64; 7] {
     out
 }
 
+/// Idle timeout for a window backed by card memory: the PC-RAM timeout,
+/// capped at 5 s on cards under 10 GiB so loose mapped windows give their
+/// ReBAR space back sooner. VRAM pressure is already handled by
+/// [`card_window_limit`] (2 s) and is not duplicated here.
+fn mapped_window_idle_ms(avail_phys: Option<u64>, tight_card: bool) -> u64 {
+    let ms = crate::host::ram_idle_ms(avail_phys);
+    if tight_card { ms.min(5_000) } else { ms }
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -2293,9 +2330,15 @@ pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     // Sample once outside both window locks. Recheck the same timeout
     // under the write lock, including the window's current backing.
-    let card_limit = card_window_limit(crate::cardmem::figures());
-    let old_enough = |s: &Shadow, idle_ms: u64| {
-        let limit = if s.mapped || s.card.is_some() { idle_ms.min(card_limit) } else { idle_ms };
+    let figures = crate::cardmem::figures();
+    let card_limit = card_window_limit(figures);
+    let tight_card = figures.is_some_and(|f| tight_vram(f.budget));
+    let old_enough = |s: &Shadow, ms: [u64; 2]| {
+        let limit = if s.mapped || s.card.is_some() {
+            ms[1].min(card_limit)
+        } else {
+            ms[0]
+        };
         // A window of memory the GPU owns holds its bytes alone: kept.
         !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit, IDLE_FRAMES)
     };
@@ -2303,9 +2346,10 @@ pub(crate) fn let_go_idle() {
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
+        tight_card,
         old_enough,
-        |s, idle_ms| {
-            old_enough(s, idle_ms)
+        |s, ms| {
+            old_enough(s, ms)
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
@@ -2335,15 +2379,16 @@ fn let_go_idle_from<T>(
     idle: impl Fn(&T, u64) -> bool,
     retire: impl FnOnce(Vec<Arc<T>>),
 ) {
-    let_go_idle_with(loose, carded, sample, |_, _| true, idle, retire);
+    let_go_idle_with(loose, carded, sample, false, |_, _| true, |w, ms| idle(w, ms[0]), retire);
 }
 
 fn let_go_idle_with<T>(
     loose: &RwLock<BTreeMap<(u64, u64), Arc<T>>>,
     carded: &Mutex<Vec<std::sync::Weak<T>>>,
     sample: impl FnOnce(bool) -> Option<u64>,
-    pre_idle: impl Fn(&T, u64) -> bool,
-    idle: impl Fn(&T, u64) -> bool,
+    tight_card: bool,
+    pre_idle: impl Fn(&T, [u64; 2]) -> bool,
+    idle: impl Fn(&T, [u64; 2]) -> bool,
     retire: impl FnOnce(Vec<Arc<T>>),
 ) {
     // Only a hint for sampling. Even an empty sweep can reopen the optional
@@ -2353,7 +2398,9 @@ fn let_go_idle_with<T>(
     if !have_windows {
         return;
     }
-    let idle_ms = crate::host::ram_idle_ms(available);
+    let pc_ms = crate::host::ram_idle_ms(available);
+    let mapped_ms = mapped_window_idle_ms(available, tight_card);
+    let idle_ms = [pc_ms, mapped_ms];
     // Pre-filter under the shared read lock so active sweeps never stall
     // recording threads on `LOOSE.write()` when zero windows are eligible,
     // and only candidate keys are re-verified under the exclusive write lock.
@@ -7503,12 +7550,12 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_cap(current_budget()) {
             return false;
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_copy_cap(current_budget()) {
             return false;
         }
         mirrored(start, len, true)
@@ -8329,12 +8376,46 @@ mod idle_sweep_tests {
                 assert!(have_windows);
                 Some(0)
             },
+            false,
             |_, _| false,
             |_, _| panic!("write-locked idle check ran with no candidates"),
             |_| panic!("retired an empty batch"),
         );
         assert!(carded.lock().unwrap().is_empty());
         assert_eq!(loose.read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn tight_card_caps_follow_an_explicit_10_gib_budget_threshold() {
+        const GIB: u64 = 1 << 30;
+        assert!(!tight_vram(0));
+        assert!(tight_vram(6656 << 20)); // ~6.5 GiB reported budget on an 8 GB card
+        assert!(tight_vram((10 * GIB) - 1));
+        assert!(!tight_vram(10 * GIB));
+        assert!(!tight_vram(11 * GIB)); // a 12 GB card keeps the roomy caps
+
+        assert_eq!(card_copy_cap(6656 << 20), 768 << 20);
+        assert_eq!(card_copy_cap(11 * GIB), 1024 << 20);
+        assert_eq!(window_mapped_cap(6656 << 20), 256 << 20);
+        assert_eq!(window_mapped_cap(11 * GIB), 4096 << 20);
+    }
+
+    #[test]
+    fn tight_vram_mapped_windows_time_out_sooner_and_pressure_still_wins() {
+        assert_eq!(mapped_window_idle_ms(Some(8 << 30), true), 5_000);
+        assert_eq!(mapped_window_idle_ms(Some(8 << 30), false), 10_000);
+        // PC RAM pressure still tightens both.
+        assert_eq!(mapped_window_idle_ms(Some(1 << 30), true), 2_000);
+        assert_eq!(mapped_window_idle_ms(Some(1 << 30), false), 2_000);
+
+        // VRAM pressure is card_window_limit's job and still caps mapped windows at 2 s.
+        use crate::cardmem::Figures;
+        let budget = 6656 << 20;
+        let under = Figures { budget, system: 7899 << 20, used: 5800 << 20 };
+        assert_eq!(card_window_limit(Some(under)), u64::MAX);
+        let over = Figures { used: budget, ..under };
+        assert_eq!(card_window_limit(Some(over)), 2_000);
+        assert_eq!(mapped_window_idle_ms(Some(8 << 30), true).min(card_window_limit(Some(over))), 2_000);
     }
 }
 
