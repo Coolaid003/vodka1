@@ -176,7 +176,10 @@ fn selected_heap_size_with(
             let (chunk, tight) = geometry();
             geometry_heap_size(chunk, tight)
         }
-        Kind::Card => card.unwrap_or_else(automatic),
+        Kind::Card => card.unwrap_or_else(|| {
+            let auto = automatic();
+            if auto <= SMALL_CARD_HEAP { 16 << 20 } else { auto }
+        }),
         // Preserve system memory heap sizing and the upload refill window.
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic().max(64 << 20),
     }
@@ -1252,7 +1255,8 @@ mod tests {
             assert_eq!(card, None);
             for dedicated in [0, 6 << 30, 12 << 30] {
                 let auto = heap_size_for(dedicated);
-                assert_eq!(selected_heap_size(Kind::Card, || auto, card), auto);
+                let expected = if auto <= SMALL_CARD_HEAP { 16 << 20 } else { auto };
+                assert_eq!(selected_heap_size(Kind::Card, || auto, card), expected);
             }
         }
     }
@@ -1394,7 +1398,7 @@ fn buffer_with(
     attach: impl FnOnce(&ID3D12Resource, &IUnknown) -> windows::core::Result<()>,
 ) -> Option<ID3D12Resource> {
     let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
+    if len > MOST.min(heap_size_of(kind)) {
         return None;
     }
     let (heap, number, at) = take(device, kind, len)?;
@@ -1498,10 +1502,10 @@ impl Drop for Tiles {
 /// of a heap of `kind` for `pool`, with no buffer in it; `None` where it is larger or no heap
 /// has room and none can be made.
 pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Option<Tiles> {
-    if len == 0 || !len.is_multiple_of(STEP) || len > MOST {
+    let kind = fixed_kind(kind, pool, len);
+    if len == 0 || !len.is_multiple_of(STEP) || len > MOST.min(heap_size_of(kind)) {
         return None;
     }
-    let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })

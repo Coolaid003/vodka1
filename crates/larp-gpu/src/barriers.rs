@@ -1152,7 +1152,20 @@ impl Read {
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
         let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let depth_unordered = !resource.is_null() && crate::resource::depth_and_unordered(resource);
+        let [from, to] = r.layout;
+        let (twin_global, twin_copy) = twin_barrier_actions(from, to, r.flags);
+        let need_twin = depth_unordered && (twin_global || twin_copy.is_some());
+        let Some((copy, twin)) = (!resource.is_null())
+            .then(|| {
+                if need_twin {
+                    crate::resource::host_side_with_twin(resource)
+                } else {
+                    crate::resource::host_side(resource)
+                }
+            })
+            .flatten()
+        else {
             self.refused += 1;
             return;
         };
@@ -1162,7 +1175,6 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
         let resource = copy.texture.as_raw();
         // Indices are only handles into this call's keep-alive list. Reuse
         // the last one for mip runs. Searching all prior textures makes a
