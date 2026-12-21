@@ -19,8 +19,8 @@
 //! of all of them ([`Parts`]); each identity has its own file and its header
 //! must still match. A name with this run's own sampler places is never
 //! kept ([`note`]). A pipeline passed over by the manifest still has its blob
-//! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
-//! made as before.
+//! checked against the blob index or writer queue. A miss still goes
+//! through normal pipeline creation.
 //!
 //! Each `warm-manifest-v2-<identity>.bin` beside the blobs holds [`MAGIC`], the
 //! identity (32 bytes), then records in strictly increasing key order. Each
@@ -41,7 +41,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock, RwLock};
 
 use larp_shader::emit::Strips;
 
@@ -387,7 +387,7 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    state: Mutex<State>,
+    state: RwLock<State>,
     trimmed: Once,
 }
 
@@ -401,8 +401,12 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
-    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
+fn state(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
+    loaded.state.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn state_mut(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
+    loaded.state.write().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -486,7 +490,7 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
         }
         Err(reason) => (Entries::new(), reason),
     };
-    let state = Mutex::new(State { entries, dirty: false });
+    let state = RwLock::new(State { entries, dirty: false });
     let loaded = Loaded {
         generation: larp_shader::emit::settings_generation(),
         mode,
@@ -519,10 +523,14 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
+    expected_id(key).map(|id| to_hex(&id))
+}
+
+/// Keep the binary blob ID when probing the in-memory disk index.
+pub(super) fn expected_id(key: &str) -> Option<[u8; 16]> {
     let loaded = active()?;
     let key = hex16(key)?;
-    let name = *state(loaded).entries.get(&key)?;
-    Some(to_hex(&name))
+    state(loaded).entries.get(&key).copied()
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -533,7 +541,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = active() else { return };
-    let mut state = state(loaded);
+    let mut state = state_mut(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
     }
@@ -556,7 +564,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (active(), hex16(key)) else { return };
-    let mut state = state(loaded);
+    let mut state = state_mut(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
     }
@@ -596,7 +604,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let (count, mut bytes) = {
-        let mut state = state(loaded);
+        let mut state = state_mut(loaded);
         if !state.dirty {
             return None;
         }
@@ -617,7 +625,7 @@ fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(e) => {
-            state(loaded).dirty = true;
+            state_mut(loaded).dirty = true;
             Some(Err(e))
         }
     }
@@ -753,12 +761,14 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-fn to_hex(bytes: &[u8; 16]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::with_capacity(32), |mut text, b| {
-        let _ = write!(text, "{b:02x}");
-        text
-    })
+pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut name = String::with_capacity(32);
+    for &byte in bytes {
+        name.push(HEX[usize::from(byte >> 4)] as char);
+        name.push(HEX[usize::from(byte & 15)] as char);
+    }
+    name
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -1253,7 +1263,7 @@ mod tests {
             let (loaded, _) = load_from(&dir, id, Mode::On);
             assert!(state(&loaded).entries.is_empty());
             assert!(flush_loaded(&loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
+            *state_mut(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         }
         for (id, blob) in [(a, name(2)), (b, name(3))] {
@@ -1287,7 +1297,7 @@ mod tests {
         assert_eq!(loaded.path, dir.join(format!("warm-manifest-v2-{hex}.bin")));
         assert!(state(&loaded).entries.is_empty());
         assert!(flush_loaded(&loaded).is_none());
-        *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
+        *state_mut(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
         // Block the final rename after the temporary file was written.
         std::fs::create_dir(&loaded.path)?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
@@ -1331,7 +1341,7 @@ mod tests {
             let listed = state(&loaded).entries.contains_key(&name(1));
             assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
             assert!(flush_loaded(&loaded).is_none());
-            *state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
+            *state_mut(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
             let (recovered, _) = load_from(&dir, id, Mode::On);
             assert_eq!(state(&recovered).entries, Entries::from([(name(1), name(4))]));
@@ -1367,7 +1377,7 @@ mod tests {
         assert_eq!(found, "current");
         assert!(flush_loaded(&warm).is_none());
         let (loaded, _) = load_from(&dir, [99; IDENTITY], Mode::On);
-        state(&loaded).dirty = true;
+        state_mut(&loaded).dirty = true;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 0);
         assert!(loaded.path.is_file());
         for i in 1..=KEEP_MANIFESTS + 1 {
@@ -1384,7 +1394,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-checkpoint-{}-{nonce}", std::process::id()));
         let entries = Entries::from([(name(1), name(2))]);
         let (loaded, _) = load_from(&dir, [7; IDENTITY], Mode::On);
-        *state(&loaded) = State { entries: entries.clone(), dirty: true };
+        *state_mut(&loaded) = State { entries: entries.clone(), dirty: true };
         // A file in the directory's place forces a real failed write.
         std::fs::write(&dir, b"occupied")?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
@@ -1459,6 +1469,17 @@ mod tests {
         check_invalid(body.clone());
         body[HEADER..HEADER + 16].copy_from_slice(&name(5));
         check_invalid(body);
+    }
+
+    #[test]
+    fn blob_names_keep_leading_zeros_and_lowercase_hex() {
+        let mut bytes = [0; 16];
+        for value in 0..=u8::MAX {
+            bytes[15] = value;
+            let text = to_hex(&bytes);
+            assert_eq!(text, format!("{value:032x}"));
+            assert_eq!(hex16(&text), Some(bytes));
+        }
     }
 
     #[test]
