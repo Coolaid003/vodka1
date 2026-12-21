@@ -4,10 +4,11 @@
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const SHARDS: usize = 16;
+const _: () = assert!(SHARDS == u16::BITS as usize);
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 const MAX_RECORD_BYTES: usize = 4 * MIB;
@@ -28,6 +29,56 @@ struct Key {
     size: u32,
 }
 
+/// One open file. Queued reads keep it alive, so once it drops no request
+/// can use or insert a cache key with this generation again.
+pub(super) struct Generation {
+    id: u64,
+    touched: AtomicU16,
+}
+
+impl Generation {
+    pub(super) fn new() -> Self {
+        static NEXT_OPEN: AtomicU64 = AtomicU64::new(1);
+        Self {
+            id: NEXT_OPEN.fetch_add(1, Relaxed),
+            touched: AtomicU16::new(0),
+        }
+    }
+
+    fn remember(&self, index: usize) {
+        let bit = 1 << index;
+        if self.touched.load(Relaxed) & bit == 0 {
+            self.touched.fetch_or(bit, Relaxed);
+        }
+    }
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        // The last file reference follows all worker accesses. No cache
+        // initialization or locking for files without a cacheable miss.
+        let mask = *self.touched.get_mut();
+        if mask == 0 {
+            return;
+        }
+        // Like insert_and_collect, reserve before locking and reuse the
+        // same space across shards. Close can run on a non-worker thread.
+        let mut retired = Vec::new();
+        let _ = retired.try_reserve_exact(MAX_ENTRIES);
+        for (i, shard) in shards().iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                let whole = shard
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_file(self.id, &mut retired);
+                // Drop the detached shard and any collected buffers unlocked.
+                drop(whole);
+                retired.clear();
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Shard {
     used: usize,
@@ -36,6 +87,32 @@ struct Shard {
 }
 
 impl Shard {
+    /// Detach a whole shard when possible. Otherwise return just this file's
+    /// buffers in `retired` for the caller to drop after unlocking.
+    fn remove_file(&mut self, id: u64, retired: &mut Vec<Arc<Vec<u8>>>) -> Option<Self> {
+        let belongs =
+            |key: &Key| matches!(key.source, Source::File { generation, .. } if generation == id);
+        if self.order.iter().all(belongs) {
+            return Some(std::mem::take(self));
+        }
+        // Preserve the remaining clock order and second chances.
+        self.order.retain(|key| {
+            if !belongs(key) {
+                return true;
+            }
+            if let Some((value, _)) = self.data.remove(key) {
+                self.used -= value.capacity();
+                // Under allocation pressure fall back to immediate release,
+                // as for ordinary eviction. Never grow the list under lock.
+                if retired.len() < retired.capacity() {
+                    retired.push(value);
+                }
+            }
+            false
+        });
+        None
+    }
+
     fn get(&mut self, key: &Key) -> Option<Arc<Vec<u8>>> {
         let (value, used) = self.data.get_mut(key)?;
         *used = true;
@@ -176,15 +253,22 @@ pub(super) fn release_decoded() {
     }
 }
 
-fn shard(key: &Key) -> &'static Mutex<Shard> {
-    let shards = CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()));
+fn shards() -> &'static [Mutex<Shard>; SHARDS] {
+    CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::default()))
+}
+
+fn shard_index(key: &Key) -> usize {
     let seed = match key.source {
         Source::File {
             generation, offset, ..
         } => offset ^ generation.wrapping_mul(0x9e3779b97f4a7c15),
         Source::Memory(bytes) => u64::from_le_bytes(bytes[..8].try_into().unwrap()),
     };
-    &shards[(seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize]
+    (seed.wrapping_mul(0x9e3779b97f4a7c15) >> 60) as usize
+}
+
+fn shard(key: &Key) -> &'static Mutex<Shard> {
+    &shards()[shard_index(key)]
 }
 
 fn count(hit: bool, size: usize, memory: bool) {
@@ -270,28 +354,38 @@ fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
         return Lookup::Miss(Miss(None));
     }
     let memory = request.options & MEMORY_SOURCE != 0;
-    let source = if memory {
+    let (source, generation) = if memory {
         // SAFETY: request validation and lifetime are the same as read_source.
         let bytes = unsafe {
             std::slice::from_raw_parts(request.source.cast::<u8>(), request.source_size as usize)
         };
-        Source::Memory(*blake3::hash(bytes).as_bytes())
+        (Source::Memory(*blake3::hash(bytes).as_bytes()), None)
     } else {
         // SAFETY: file reference is held by this worker until completion.
         let file = unsafe { &*request.source.cast::<super::Instance<super::File>>() };
-        Source::File {
-            generation: file.state.generation,
+        let generation = &file.state.generation;
+        let source = Source::File {
+            generation: generation.id,
             offset: request.offset,
             bytes: request.source_size,
-        }
+        };
+        (source, Some(generation))
     };
     let key = Key { source, size };
-    let bucket = shard(&key);
+    let index = shard_index(&key);
+    let bucket = &shards()[index];
     let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
     count(hit.is_some(), size as usize, memory);
     match hit {
         Some(data) => Lookup::Hit(data),
-        None => Lookup::Miss(Miss(Some((key, limit)))),
+        None => {
+            // Both a disk hit and a fresh decode can populate this shard.
+            // Track it here while the queued read still owns the file.
+            if let Some(generation) = generation {
+                generation.remember(index);
+            }
+            Lookup::Miss(Miss(Some((key, limit))))
+        }
     }
 }
 
@@ -653,13 +747,17 @@ pub(super) mod tests {
         request.options = ZLIB;
         request.source_size -= missing as u32;
         key.source = Source::File {
-            generation: file.state.generation,
+            generation: file.state.generation.id,
             offset: 0,
             bytes: request.source_size,
         };
         let cacheable = expected.is_ok() && missing == 0 && first_read.is_none();
         let out = compare(request, key, expected, cacheable);
         drop(file);
+        let bucket = shard(&key).lock().unwrap();
+        assert!(!bucket.data.contains_key(&key));
+        assert!(!bucket.order.contains(&key));
+        drop(bucket);
         if first_read.is_some() {
             std::fs::remove_file(alternate).unwrap();
         }
@@ -948,6 +1046,115 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn queued_disk_hit_is_retired_on_last_release() {
+        use super::super::{QueuedRequest, release};
+
+        let handle = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let file = File::new(handle, None);
+        let key = Key { size: 4096, ..key(file.generation.id) };
+        let source = Instance::create(Object::new("dstorage file", &FILE_VTABLE), file);
+        let (mut request, _) = memory_request(b"test", key.size as usize);
+        request.options = ZLIB;
+        request.source = source;
+        let mut queued = QueuedRequest::new(request);
+        assert_eq!(release(source.cast::<Instance<File>>()), 1);
+
+        let Lookup::Miss(miss) = lookup_with_limit(&queued, MIB) else {
+            panic!("new file already cached");
+        };
+        miss.remember_stored(&[7; 32]);
+        let Lookup::Hit(active) = lookup_with_limit(&queued, MIB) else {
+            panic!("disk hit was not cached");
+        };
+        queued.release_file();
+        let bucket = shard(&key).lock().unwrap();
+        assert!(!bucket.data.contains_key(&key));
+        assert!(!bucket.order.contains(&key));
+        assert_eq!(active.as_slice(), &[7; 32]);
+        assert_eq!(Arc::strong_count(&active), 1);
+    }
+
+    #[test]
+    fn workers_remember_all_shards_for_the_same_file() {
+        let file = Generation::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for i in (0..SHARDS).step_by(2) {
+                    file.remember(i);
+                }
+            });
+            for i in (1..SHARDS).step_by(2) {
+                file.remember(i);
+            }
+        });
+        assert_eq!(file.touched.load(Relaxed), u16::MAX);
+    }
+
+    #[test]
+    fn closing_without_retirement_space_still_releases_shared_blocks() {
+        let mut cache = Shard::default();
+        let mut retired = Vec::new();
+        for id in [1, 2] {
+            cache.insert(key(id), Arc::new(vec![3; 8]), 16, &mut retired);
+        }
+        let idle = Arc::downgrade(&cache.get(&key(1)).unwrap());
+        assert!(cache.remove_file(1, &mut retired).is_none());
+        assert!(idle.upgrade().is_none());
+        assert_eq!(retired.capacity(), 0);
+        assert_eq!(cache.order, [key(2)]);
+        assert_eq!(cache.used, 8);
+    }
+
+    #[test]
+    fn closing_the_only_file_detaches_the_whole_shard() {
+        let mut cache = Shard::default();
+        cache.insert(key(1), Arc::new(vec![3; 8]), 8, &mut Vec::new());
+        let active = cache.get(&key(1)).unwrap();
+        let mut retired = Vec::new();
+        let whole = cache.remove_file(1, &mut retired).unwrap();
+        assert!(retired.is_empty());
+        assert_eq!(whole.used, 8);
+        assert_eq!(cache.used, 0);
+        assert!(cache.data.is_empty() && cache.order.is_empty());
+        drop(whole);
+        assert_eq!(Arc::strong_count(&active), 1);
+    }
+
+    #[test]
+    fn closing_one_file_preserves_other_files_and_memory_blocks() {
+        let mut cache = Shard::default();
+        let mut second = key(1);
+        if let Source::File { ref mut offset, .. } = second.source {
+            *offset = 4096;
+        }
+        let memory = Key {
+            source: Source::Memory([0; 32]),
+            size: 8,
+        };
+        for k in [key(1), key(2), second, memory, key(3)] {
+            let mut bytes = vec![7; 8];
+            if k == second {
+                bytes.truncate(3);
+            }
+            cache.insert(k, Arc::new(bytes), 40, &mut Vec::new());
+        }
+        let active = cache.get(&key(1)).unwrap();
+        cache.get(&key(2)).unwrap();
+        let mut retired = Vec::with_capacity(2);
+        assert!(cache.remove_file(1, &mut retired).is_none());
+        assert_eq!(retired.len(), 2);
+        drop(retired);
+        assert_eq!(active.as_slice(), &[7; 8]);
+        assert_eq!(cache.used, 24);
+        assert_eq!(cache.order, [key(2), memory, key(3)]);
+        assert!(!cache.data.contains_key(&key(1)));
+        assert!(!cache.data.contains_key(&second));
+        cache.insert(key(4), Arc::new(vec![8; 8]), 24, &mut Vec::new());
+        assert_eq!(cache.order, [key(3), key(2), key(4)]);
+        assert_eq!(cache.used, 24);
+    }
+
+    #[test]
     fn pressure_releases_cache_ownership_but_keeps_active_copies() {
         // Clearing the process-wide cache must not race the cache hit tests.
         const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
@@ -966,12 +1173,16 @@ pub(super) mod tests {
             return;
         }
 
-        let bucket = shard(&key(0));
+        let file = Generation::new();
+        let block = key(file.id);
+        let other = Key { size: 7, ..block };
+        let bucket = shard(&block);
+        file.remember(shard_index(&block));
         let mut cache = bucket.lock().unwrap();
-        cache.insert(key(0), Arc::new(vec![7; 8]), 16, &mut Vec::new());
-        cache.insert(key(1), Arc::new(vec![9; 8]), 16, &mut Vec::new());
-        let active = cache.get(&key(0)).unwrap();
-        let idle = Arc::downgrade(&cache.get(&key(1)).unwrap());
+        cache.insert(block, Arc::new(vec![7; 8]), 16, &mut Vec::new());
+        cache.insert(other, Arc::new(vec![9; 7]), 16, &mut Vec::new());
+        let active = cache.get(&block).unwrap();
+        let idle = Arc::downgrade(&cache.get(&other).unwrap());
         drop(cache);
 
         release_decoded();
@@ -980,8 +1191,15 @@ pub(super) mod tests {
         assert_eq!(active.as_slice(), &[7; 8]);
         let mut cache = bucket.lock().unwrap();
         assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
-        cache.insert(key(0), Arc::new(vec![3; 8]), 8, &mut Vec::new());
-        assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
+
+        // A retry can refill the same shard before the file closes.
+        cache.insert(block, Arc::new(vec![3; 8]), 8, &mut Vec::new());
+        assert_eq!(cache.get(&block).unwrap().as_slice(), &[3; 8]);
+        drop(cache);
+        drop(file);
+        let cache = bucket.lock().unwrap();
+        assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
+        assert_eq!(active.as_slice(), &[7; 8]);
     }
 
     #[test]
