@@ -1274,10 +1274,12 @@ fn heap_dimensions(members: impl Iterator<Item = (u64, u64)>) -> (u64, u64) {
     (top.next_multiple_of(page).next_multiple_of(alignment), alignment)
 }
 
+fn heap_bytes(ones: &[Packed], there: &[(u64, u64, usize)]) -> u64 {
+    heap_dimensions(there.iter().map(|&(_, end, i)| (end, ones[i].alignment))).0
+}
+
 fn heaps_bytes(ones: &[Packed], placed: &Heaps) -> u64 {
-    placed.iter().map(|there| {
-        heap_dimensions(there.iter().map(|&(_, end, i)| (end, ones[i].alignment))).0
-    }).sum()
+    placed.iter().map(|there| heap_bytes(ones, there)).sum()
 }
 
 /// Whether in `placed` every member is on its alignment and every two
@@ -1303,12 +1305,12 @@ fn layout_respects(
 
 /// Placed alias-pool packing in several orders (`LARP_POOL_PACK`, up to
 /// 256 members; `LARP_UHD_PACK`, up to 1024; ported from VODKA v0.7.1),
-/// each member at the lowest aligned offset where it overlaps everything
-/// placed by no more than `allow` and only what it `shares` a page with
-/// ([`pack_offset`]). The layout whose heaps come to the fewest bytes is
-/// kept, `fallback` (the size-ordered one made before) unless one is
-/// strictly smaller; every candidate is checked against the same limits
-/// ([`layout_respects`]) before it can be kept.
+/// including one order chosen as members are placed. Members must share
+/// a page to overlap, and overlap is bounded by `allow`. Keep the
+/// smallest total across the fixed orders, then compare the dynamic
+/// order per heap. Scores include heap alignment.
+/// Each improvement must pass [`layout_respects`]. Ties keep the
+/// earlier layout, starting with the size-ordered `fallback`.
 #[allow(clippy::too_many_arguments)]
 fn multi_order_pack(
     ones: &[Packed],
@@ -1362,6 +1364,11 @@ fn multi_order_pack(
             }),
             _ => {}
         }
+        // With uniform alignment the first pass repeats the size order.
+        // Skip identical unhinted passes to offset the extra candidate.
+        if order == by_size {
+            continue;
+        }
         trials.push((run(&order, false), "alignment/sharing"));
     }
     let before = heaps_bytes(ones, &fallback.1);
@@ -1381,8 +1388,69 @@ fn multi_order_pack(
             }
         }
     }
+    // Independent heaps have no shared offsets. A lower total can hide
+    // a larger individual allocation. Keep the existing layout on each
+    // heap unless this order reduces its rounded size.
+    let (starts, earlier) = pack_by_start(ones, heaps_n, phys_hint, shares, &allow);
+    if layout_respects(ones, &starts, &earlier, shares, &allow) {
+        for (current, trial) in best.1.iter_mut().zip(earlier) {
+            let old = heap_bytes(ones, current);
+            let new = heap_bytes(ones, &trial);
+            if new < old {
+                for &(start, _, i) in &trial {
+                    best.0[i] = start;
+                }
+                *current = trial;
+                best_total -= old - new;
+                kind = "earliest start";
+            }
+        }
+    }
     tracing::info!(members = n, before, best_total, saved = before - best_total, order = kind, "alias pool packing");
     best
+}
+
+/// Build one more candidate by picking the next member from the space
+/// left by the members already placed. Break ties by guest page order.
+fn pack_by_start(
+    ones: &[Packed],
+    heaps_n: usize,
+    phys_hint: &[u64],
+    shares: &[Vec<bool>],
+    allow: impl Fn(usize, usize) -> u64,
+) -> (Vec<u64>, Heaps) {
+    let mut offsets = vec![0u64; ones.len()];
+    let mut placed: Heaps = vec![Vec::new(); heaps_n];
+    for (heap, there) in placed.iter_mut().enumerate() {
+        let mut remaining: Vec<_> = (0..ones.len()).filter(|&i| ones[i].heap == heap).collect();
+        while !remaining.is_empty() {
+            let next = (0..remaining.len())
+                .min_by_key(|&k| {
+                    let i = remaining[k];
+                    (offsets[i], phys_hint[i], i)
+                })
+                .unwrap();
+            let i = remaining.swap_remove(next);
+            let one = &ones[i];
+            let end = offsets[i] + one.size;
+            there.push((offsets[i], end, i));
+
+            // Starts never decrease. Unless the smaller can fit entirely
+            // inside its partner, the next start is at least this end minus
+            // the allowed overlap. Apply each pair's constraint just once.
+            for &j in &remaining {
+                let other = &ones[j];
+                if offsets[j] >= end {
+                    continue;
+                }
+                let cap = if shares[i][j] { allow(i, j) } else { 0 };
+                if cap < one.size.min(other.size) {
+                    offsets[j] = offsets[j].max((end - cap).next_multiple_of(other.alignment));
+                }
+            }
+        }
+    }
+    (offsets, placed)
 }
 
 /// The lowest `alignment`-aligned offset for a member of `size` bytes that
@@ -2135,6 +2203,62 @@ mod packing_tests {
     }
 
     #[test]
+    fn host_expansion_can_change_which_member_fits_next() {
+        let p = PAGE as u64;
+        // Guest pages [0, 3), [0, 8), [2, 9) become 5, 10 and 9 pages
+        // on the host. The prior orders use 16 pages. Placing the 5-page
+        // member first permits starts 0, 2 and 5 under the same limits.
+        let sizes = [5 * p, 10 * p, 9 * p];
+        let guest = [3 * p, 8 * p, 7 * p];
+        let common = [[0, 3, 1], [3, 0, 6], [1, 6, 0]];
+        let ones = [0, 1, 2].map(|i| Packed { size: sizes[i], alignment: p, heap: 0, address: i });
+        let shares = vec![vec![false, true, true], vec![true, false, true], vec![true, true, false]];
+        let limit = |i: usize, j: usize| allowed_overlap(common[i][j] * p, guest[i], sizes[i], guest[j], sizes[j]);
+        let fallback = (vec![19 * p, 0, 10 * p], vec![vec![(0, 10 * p, 1), (10 * p, 19 * p, 2), (19 * p, 24 * p, 0)]]);
+        let (at, heaps) = multi_order_pack(
+            &ones, 1, &[1, 2, 0], &[0, 0, 2 * p], &[true; 3], &shares, limit, false, fallback,
+        );
+        assert!(layout_respects(&ones, &at, &heaps, &shares, limit));
+        assert_eq!(heaps_bytes(&ones, &heaps), 14 * p);
+    }
+
+    #[test]
+    fn shrink_one_heap_without_growing_another() {
+        let p = PAGE as u64;
+        let sizes = [5, 10, 9, 2, 20, 2];
+        let ones: Vec<_> = sizes.iter().enumerate().map(|(i, &len)| Packed {
+            size: len * p, alignment: p, heap: i / 3, address: i,
+        }).collect();
+        // The first three have the expansion case above. The last three
+        // share one page at each end of member 3. Their existing 22-page
+        // layout beats the new order's 23, despite the better total.
+        let mut shares = vec![vec![false; 6]; 6];
+        let mut limits = [[0; 6]; 6];
+        for (i, j, pages) in [(0, 1, 3), (0, 2, 1), (1, 2, 7), (3, 4, 1), (3, 5, 1)] {
+            shares[i][j] = true;
+            shares[j][i] = true;
+            limits[i][j] = pages * p;
+            limits[j][i] = pages * p;
+        }
+        let allow = |i: usize, j: usize| limits[i][j];
+        let fallback = (
+            vec![19 * p, 0, 10 * p, 20 * p, 0, 22 * p],
+            vec![
+                vec![(0, 10 * p, 1), (10 * p, 19 * p, 2), (19 * p, 24 * p, 0)],
+                vec![(0, 20 * p, 4), (20 * p, 22 * p, 3), (22 * p, 24 * p, 5)],
+                vec![],
+            ],
+        );
+        let (at, heaps) = multi_order_pack(
+            &ones, 3, &[4, 1, 2, 0, 3, 5], &[0, 0, 2 * p, 9 * p, 9 * p, 10 * p],
+            &[true, true, true, false, false, false], &shares, allow, false, fallback,
+        );
+        assert!(layout_respects(&ones, &at, &heaps, &shares, allow));
+        let pages: Vec<_> = heaps.iter().map(|h| h.iter().map(|&(_, end, _)| end / p).max().unwrap_or(1)).collect();
+        assert_eq!(pages, [14, 22, 1]);
+    }
+
+    #[test]
     fn interval_packer_returns_first_legal_aligned_start() {
         let mut seed = 917u32;
         let mut next = |n| {
@@ -2225,7 +2349,7 @@ mod packing_tests {
             u64::from(seed >> 8) % n
         };
         for round in 0..300 {
-            // Exercise all ten orders for a pool above the small-pool cutoff.
+            // Exercise all orders for a pool above the small-pool cutoff.
             let n = if round == 0 { 257 } else { 2 + next(40) as usize };
             let heaps_n = if round % 3 == 0 { 3 } else { 1 };
             let ones: Vec<Packed> = (0..n)
@@ -2266,6 +2390,8 @@ mod packing_tests {
             let before = heaps_bytes(&ones, &placed);
             let hints: Vec<u64> = (0..n).map(|_| next(64) * p).collect();
             let expanded: Vec<bool> = (0..n).map(|_| next(2) == 0).collect();
+            let (at, trial) = pack_by_start(&ones, heaps_n, &hints, &shares, allow);
+            assert!(layout_respects(&ones, &at, &trial, &shares, allow));
             let (o, best) =
                 multi_order_pack(&ones, heaps_n, &order, &hints, &expanded, &shares, allow, round % 2 == 0, (offsets, placed));
             assert!(layout_respects(&ones, &o, &best, &shares, allow));
