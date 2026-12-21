@@ -1306,11 +1306,10 @@ fn layout_respects(
 /// Placed alias-pool packing in several orders (`LARP_POOL_PACK`, up to
 /// 256 members; `LARP_UHD_PACK`, up to 1024; ported from VODKA v0.7.1),
 /// including one order chosen as members are placed. Members must share
-/// a page to overlap, and overlap is bounded by `allow`. Keep the
-/// smallest total across the fixed orders, then compare the dynamic
-/// order per heap. Scores include heap alignment.
-/// Each improvement must pass [`layout_respects`]. Ties keep the
-/// earlier layout, starting with the size-ordered `fallback`.
+/// a page to overlap, and overlap is bounded by `allow`. Compare
+/// each heap independently across all orders, including its alignment.
+/// Each improvement must pass [`layout_respects`]. On ties keep
+/// the placement chosen before revisiting the fixed orders.
 #[allow(clippy::too_many_arguments)]
 fn multi_order_pack(
     ones: &[Packed],
@@ -1375,25 +1374,36 @@ fn multi_order_pack(
     let mut best = fallback;
     let mut best_total = before;
     let mut kind = "size (greedy)";
-    for (trial, name) in trials {
+    // Preserve the existing placements on ties. Save displaced layouts,
+    // including the fallback, for the per-heap comparison below.
+    for (trial, name) in &mut trials {
         let bytes = heaps_bytes(ones, &trial.1);
         if bytes < best_total {
             if layout_respects(ones, &trial.0, &trial.1, shares, &allow) {
-                best = trial;
+                std::mem::swap(&mut best, trial);
                 best_total = bytes;
-                kind = name;
+                std::mem::swap(&mut kind, name);
             } else {
                 // (Never expected: `pack_offset` places under the same limits.)
-                tracing::warn!(order = name, "alias pool packing: a candidate broke the overlap limits; not used");
+                tracing::warn!(order = *name, "alias pool packing: a candidate broke the overlap limits; not used");
             }
         }
     }
-    // Independent heaps have no shared offsets. A lower total can hide
-    // a larger individual allocation. Keep the existing layout on each
-    // heap unless this order reduces its rounded size.
-    let (starts, earlier) = pack_by_start(ones, heaps_n, phys_hint, shares, &allow);
-    if layout_respects(ones, &starts, &earlier, shares, &allow) {
-        for (current, trial) in best.1.iter_mut().zip(earlier) {
+    // A hinted order can save space on one heap but lose overall by
+    // leaving gaps on another. Compare the new order first, then revisit
+    // the other layouts only when there are independent heaps.
+    if heaps_n == 1 {
+        trials.clear();
+    }
+    trials.push((pack_by_start(ones, heaps_n, phys_hint, shares, &allow), "earliest start"));
+    for ((starts, placed), name) in trials.into_iter().rev() {
+        let improves = placed.iter().zip(&best.1).any(|(trial, current)| {
+            heap_bytes(ones, trial) < heap_bytes(ones, current)
+        });
+        if !improves || !layout_respects(ones, &starts, &placed, shares, &allow) {
+            continue;
+        }
+        for (current, trial) in best.1.iter_mut().zip(placed) {
             let old = heap_bytes(ones, current);
             let new = heap_bytes(ones, &trial);
             if new < old {
@@ -1402,7 +1412,7 @@ fn multi_order_pack(
                 }
                 *current = trial;
                 best_total -= old - new;
-                kind = "earliest start";
+                kind = if heaps_n == 1 { name } else { "per heap" };
             }
         }
     }
@@ -2256,6 +2266,37 @@ mod packing_tests {
         assert!(layout_respects(&ones, &at, &heaps, &shares, allow));
         let pages: Vec<_> = heaps.iter().map(|h| h.iter().map(|&(_, end, _)| end / p).max().unwrap_or(1)).collect();
         assert_eq!(pages, [14, 22, 1]);
+    }
+
+    #[test]
+    fn keep_a_smaller_hinted_heap_even_when_the_total_grows() {
+        let p = PAGE as u64;
+        // The first three members all start on guest page zero. The
+        // hinted order saves a page there but adds gaps in heaps 1 and 2.
+        let sizes = [6, 5, 5, 1, 1];
+        let guest = [4u64, 3, 5, 1, 1];
+        let ones = [0, 1, 2, 3, 4].map(|i| Packed {
+            size: sizes[i] * p, alignment: p, heap: [0, 0, 0, 1, 2][i], address: i,
+        });
+        let shares: Vec<Vec<_>> = (0..5)
+            .map(|i| (0..5).map(|j| i < 3 && j < 3 && i != j).collect())
+            .collect();
+        let limit = |i: usize, j: usize| {
+            let common = if shares[i][j] { guest[i].min(guest[j]) } else { 0 };
+            allowed_overlap(common * p, guest[i] * p, ones[i].size, guest[j] * p, ones[j].size)
+        };
+        let fallback = (
+            vec![0, 6 * p, 11 * p, 0, 0],
+            vec![vec![(0, 6 * p, 0), (6 * p, 11 * p, 1), (11 * p, 16 * p, 2)], vec![(0, p, 3)], vec![(0, p, 4)]],
+        );
+        let (at, heaps) = multi_order_pack(
+            &ones, 3, &[0, 1, 2, 3, 4], &[0, 0, 0, 5 * p, 6 * p],
+            &[true, true, false, false, false], &shares, limit, false, fallback,
+        );
+        assert!(layout_respects(&ones, &at, &heaps, &shares, limit));
+        let pages: Vec<_> = heaps.iter().map(|h| heap_bytes(&ones, h) / p).collect();
+        assert_eq!(pages, [8, 1, 1]);
+        assert_eq!(at, [p, 3 * p, 0, 0, 0]);
     }
 
     #[test]
