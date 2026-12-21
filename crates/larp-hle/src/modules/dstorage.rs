@@ -1065,7 +1065,8 @@ impl Lanes {
                     stats::capped_probe();
                 }
                 self.starved = true;
-                self.publish_pressure();
+                // No read was admitted. The published lane fronts still match.
+                larp_gpu::list::refresh_dstorage_pressure();
                 stats::refused();
                 return None;
             };
@@ -1129,7 +1130,9 @@ impl Lanes {
             }
             lane.flush();
         }
-        self.publish_pressure();
+        // Completion changes running reads and statuses, not waiting reads.
+        // Refresh their age, including any reads submitted since this job began.
+        larp_gpu::list::refresh_dstorage_pressure();
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
@@ -2463,6 +2466,28 @@ mod queue_tests {
             .unsubmitted.lock().unwrap()
             .push(Command::Read(QueuedRequest::new(test_req(source_size, ZLIB)), None));
         lanes.submit(id);
+    }
+
+    #[test]
+    fn pressure_keeps_the_last_waiting_read_across_refusal_and_completion() {
+        let mut lanes = test_lanes(4096);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        push_read(&mut lanes, 1, 4096);
+        let first = lanes.start().unwrap();
+        // New work arrived after the running job last published pressure.
+        push_read(&mut lanes, 2, 4096);
+        lanes.lanes.get_mut(&2).unwrap().reads.front_mut().unwrap().2.at -= Duration::from_millis(40);
+        let (waiting, legacy) = lanes.publish_pressure();
+        assert_eq!(waiting, 1);
+        assert!(lanes.start().is_none());
+        lanes.finish(&first, Ok(()));
+        let last = lanes.start().unwrap();
+        assert_eq!(last.lane, 2);
+        // start() does not set the independent starvation guard.
+        assert_eq!(last.boost, if legacy { ReadBoost::Urgent } else { ReadBoost::Normal });
+        assert_eq!(lanes.publish_pressure(), (0, legacy));
+        lanes.finish(&last, Ok(()));
     }
 
     #[test]
