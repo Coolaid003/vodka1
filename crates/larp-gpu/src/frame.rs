@@ -186,6 +186,8 @@ impl FrameClock {
         // The same 60 Hz requests can arrive under a configured cap above 60
         // (120). Keep that cap instead of falling back to 60 after a commit.
         match (asked_us, self.configured_fps) {
+            // A 25 FPS override can still receive 30 Hz at boot and on display commits (#2578).
+            (33_333, Some(25)) => interval_of(25),
             (16_667, Some(40)) => Duration::from_micros(25_000),
             (16_667, Some(fps)) if fps > 60 => interval_of(fps),
             (0, _) => SIXTIETH,
@@ -700,6 +702,63 @@ mod tests {
         assert_eq!(clock.apply_title_interval(16_667, 104), Duration::from_micros(33_333));
         assert_eq!(clock.timer.as_ref().unwrap().clocks[0].start, start);
         assert_eq!(clock.apply_title_interval(25_000, 105), Duration::from_millis(25));
+    }
+
+    #[test]
+    fn configured_25_corrects_the_30_fps_request_only() {
+        let mut clock = FrameClock {
+            configured_fps: Some(25),
+            ..Default::default()
+        };
+        let cap = Duration::from_millis(40);
+        assert_eq!(clock.apply_title_interval(33_333, 0), cap);
+        let phase = clock.timer.as_ref().unwrap().clocks;
+        assert_eq!(clock.apply_title_interval(33_333, 200), cap);
+        for (before, after) in phase.iter().zip(clock.timer.as_ref().unwrap().clocks) {
+            assert_eq!((after.start, after.first), (before.start, before.first));
+        }
+        assert_eq!(clock.effective_interval_us(0, 1), SIXTIETH);
+        for us in [16_667, 25_000, 33_332, 33_334, 40_000, 50_000] {
+            let asked = Duration::from_micros(u64::from(us));
+            assert_eq!(clock.effective_interval_us(us, 100), asked);
+        }
+        for configured_fps in [
+            None,
+            Some(0),
+            Some(20),
+            Some(24),
+            Some(26),
+            Some(30),
+            Some(40),
+            Some(60),
+            Some(120),
+        ] {
+            let clock = FrameClock {
+                configured_fps,
+                ..Default::default()
+            };
+            let asked = Duration::from_micros(33_333);
+            assert_eq!(clock.effective_interval_us(33_333, 0), asked);
+        }
+    }
+
+    #[test]
+    fn live_25_survives_a_late_display_commit_until_changed_or_cleared() {
+        let mut clock = FrameClock::default();
+        let cap = Duration::from_millis(40);
+        let asked = Duration::from_micros(33_333);
+        clock.apply(Some(25), None, 100);
+        assert_eq!(clock.effective_interval_us(16_667, 104), cap);
+        assert_eq!(clock.apply_title_interval(33_333, 105), cap);
+        clock.apply(Some(60), None, 200);
+        assert_eq!(clock.effective_interval_us(33_333, 204), SIXTIETH);
+        assert_eq!(clock.effective_interval_us(33_333, 205), asked);
+        clock.apply(Some(25), None, 300);
+        clock.apply(None, None, 301);
+        assert_eq!(clock.effective_interval_us(33_333, 301), asked);
+        clock.apply(None, Some(25), 400);
+        assert_eq!(clock.effective_interval_us(33_333, 404), cap);
+        assert_eq!(clock.effective_interval_us(33_333, 405), asked);
     }
 
     #[test]
