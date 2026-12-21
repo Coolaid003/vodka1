@@ -356,6 +356,11 @@ impl DropEvidence {
     }
 }
 
+// Published caches a reference to an Option. Keeping the success cell on
+// the heap lets the hot path point straight at it, without loading a box
+// pointer on every draw. Failures share a constant None and allocate nothing.
+struct RetainedPipeline(Option<HostPipeline>);
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -364,7 +369,9 @@ pub(crate) struct Pending {
     owner: AtomicU64,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
-    made: OnceLock<Option<HostPipeline>>,
+    // Replay can skip most pipelines using the warm manifest. Reserve space
+    // for a host pipeline only when we publish one for draws or dispatches.
+    made: OnceLock<Option<Box<RetainedPipeline>>>,
     // Published only after ready has accounted for first use. A preloaded
     // pipeline can be peeked before its first draw without consuming it.
     drawn: super::Published<HostPipeline>,
@@ -492,6 +499,15 @@ impl Pending {
     /// What identifies it across runs ([`key_of`]).
     pub(crate) fn key(&self) -> &str {
         &self.key
+    }
+
+    /// No result yet, or a permanent answer for the first-use cache.
+    fn result(&self) -> Option<&Option<HostPipeline>> {
+        const FAILED: &Option<HostPipeline> = &None;
+        self.made.get().map(|made| match made {
+            Some(p) => &p.0,
+            None => FAILED,
+        })
     }
 
     // A retained pipeline stays in MAKING after publication. A failed
@@ -642,7 +658,7 @@ impl Pending {
             if self.drawn.enabled && let Some(pipeline) = &made {
                 index_pipeline_name(&pipeline.name);
             }
-            let _ = self.made.set(made);
+            let _ = self.made.set(made.map(|p| Box::new(RetainedPipeline(Some(p)))));
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -966,7 +982,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.drawn.get().or_else(|| p.made.get()).and_then(Option::as_ref)
+    p.drawn.get().or_else(|| p.result()).and_then(Option::as_ref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -978,13 +994,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     let made = first_ready(p)?;
     // SAFETY: only shared() enables this shortcut. SHARED keeps the Arc
-    // permanently and only retained, terminal results enter made.
+    // permanently. The box stays in its OnceLock and the failure value
+    // is static, so neither answer can move or expire.
     unsafe { p.drawn.publish(made) };
     made.as_ref()
 }
 
 fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
-    if let Some(made) = p.made.get() {
+    if let Some(made) = p.result() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
             if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
@@ -1015,7 +1032,7 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
     }
     start(p, REQUESTED);
     wait_until_ready(p, frame);
-    let result = p.made.get();
+    let result = p.result();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
         // A queue snapshot cannot distinguish a missing base draw from a
@@ -4451,6 +4468,24 @@ mod tests {
             });
         }
         assert_eq!(attempts, [30, 31]);
+    }
+
+    #[test]
+    fn pending_pipeline_keeps_a_compact_result_even_on_failure() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        let pointer_slot = size_of::<OnceLock<Option<&HostPipeline>>>();
+        assert_eq!(std::mem::size_of_val(&p.made), pointer_slot);
+        assert!(p.result().is_none());
+        assert!(p.made.get().is_none());
+        assert!(peek(&p).is_none());
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        p.asked.store(7, Ordering::Relaxed);
+        assert!(p.made.set(None).is_ok());
+        assert!(ready(&p).is_none());
+        assert!(peek(&p).is_none());
+        assert!(matches!(p.made.get(), Some(None)));
+        assert!(matches!(p.result(), Some(None)));
+        assert_eq!(p.pending_state(), None);
     }
 
     #[test]
