@@ -140,6 +140,51 @@ impl Cursor<'_> {
         }
         (0..n).try_fold(0, |v, _| Some(v << 1 | self.bit()?))
     }
+
+    /// Copy whole output bytes from one packet payload at a time. Let
+    /// the bit reader handle a byte that straddles headers or skipped packets.
+    #[inline(always)]
+    fn copy_bytes(&mut self, mut bytes: usize, out: &mut Vec<u8>) -> Option<()> {
+        const BATCH: usize = 64;
+        while bytes != 0 {
+            // Leave header/stream skips and split bytes to the bit cursor. Limit
+            // wide loads to the current payload, even for a truncated packet.
+            let offset = self.pos % PACKET_BITS;
+            let at = self.pos / 8;
+            let available = (PACKET_BYTES - offset / 8).min(self.data.len().saturating_sub(at));
+            let shift = self.pos & 7;
+            if offset != 0 && shift == 0 && available != 0 {
+                let n = bytes.min(available);
+                out.extend_from_slice(&self.data[at..at + n]);
+                self.pos += n * 8;
+                bytes -= n;
+            } else if offset != 0 && bytes >= 8 && available >= 9 {
+                // Each output byte uses two adjacent input bytes. Process
+                // full batches together and keep short runs on the word path.
+                let span = bytes.min(available - 1);
+                let n = if span >= BATCH {
+                    let n = span / BATCH * BATCH;
+                    out.extend(
+                        self.data[at..=at + n]
+                            .windows(2)
+                            .map(|w| (w[0] << shift) | (w[1] >> (8 - shift))),
+                    );
+                    n
+                } else {
+                    let word = u64::from_be_bytes(self.data[at..at + 8].try_into().unwrap());
+                    let extra = u64::from(self.data[at + 8]) >> (8 - shift);
+                    out.extend_from_slice(&((word << shift) | extra).to_be_bytes());
+                    8
+                };
+                self.pos += n * 8;
+                bytes -= n;
+            } else {
+                out.push(self.bits(8)? as u8);
+                bytes -= 1;
+            }
+        }
+        Some(())
+    }
 }
 
 /// Reads the frame starting at bit `start` into `out` (cleared and reused),
@@ -207,30 +252,7 @@ fn read_frame_into_inner(
     }
     out.reserve(bits.div_ceil(8));
     cursor.pos = start;
-    let mut bytes = bits / 8;
-    while bytes != 0 {
-        // Leave header/stream skips and split bytes to the bit cursor. Limit
-        // wide loads to the current payload, even for a truncated packet.
-        let offset = cursor.pos % PACKET_BITS;
-        let at = cursor.pos / 8;
-        let available = (PACKET_BYTES - offset / 8).min(data.len().saturating_sub(at));
-        let shift = cursor.pos & 7;
-        if offset != 0 && shift == 0 && available != 0 {
-            let n = bytes.min(available);
-            out.extend_from_slice(&data[at..at + n]);
-            cursor.pos += n * 8;
-            bytes -= n;
-        } else if offset != 0 && bytes >= 8 && available >= 9 {
-            let word = u64::from_be_bytes(data[at..at + 8].try_into().unwrap());
-            let extra = u64::from(data[at + 8]) >> (8 - shift);
-            out.extend_from_slice(&((word << shift) | extra).to_be_bytes());
-            cursor.pos += 64;
-            bytes -= 8;
-        } else {
-            out.push(cursor.bits(8)? as u8);
-            bytes -= 1;
-        }
-    }
+    cursor.copy_bytes(bits / 8, out)?;
     let tail = (bits % 8) as u32;
     if tail != 0 {
         out.push((cursor.bits(tail)? as u8) << (8 - tail));
@@ -1933,6 +1955,46 @@ mod tests {
         assert!(dec.decode(&data, end, &mut out).is_err());
         assert_eq!(dec.ch[0].quant_step, 152);
         assert_eq!(out, vec![0; FRAME_SAMPLES]);
+    }
+
+    #[test]
+    fn frame_bytes_match_single_bits_across_skips_and_truncation() {
+        let mut rng = Rng(0xcace_1234_5678_90ab);
+        let mut data: Vec<u8> = (0..5 * PACKET_BYTES + 16)
+            .map(|_| rng.next() as u8)
+            .collect();
+        // Payloads are in packets 0, 2 and 5. The last packet is truncated.
+        data[..4].copy_from_slice(&1u32.to_be_bytes());
+        data[2 * PACKET_BYTES..][..4].copy_from_slice(&2u32.to_be_bytes());
+        // A 64-byte suffix gives an unaligned read only 63 full bytes.
+        for start in (HEADER_BITS..HEADER_BITS + 8)
+            .chain(PACKET_BITS - 64 * 8..PACKET_BITS - 64 * 8 + 8)
+            .chain(PACKET_BITS - 24..=PACKET_BITS)
+        {
+            for count in [0, 1, 2, 3, 16, 63, 64, 65, 129, PACKET_BYTES, PACKET_BYTES + 16] {
+                let mut slow = Cursor {
+                    data: &data,
+                    pos: start,
+                };
+                let mut expected = vec![0x42];
+                let result = (0..count).try_for_each(|_| {
+                    let mut byte = 0u8;
+                    for _ in 0..8 {
+                        byte = byte << 1 | slow.bit()? as u8;
+                    }
+                    expected.push(byte);
+                    Some(())
+                });
+                let mut fast = Cursor {
+                    data: &data,
+                    pos: start,
+                };
+                let mut actual = vec![0x42];
+                assert_eq!(fast.copy_bytes(count, &mut actual), result);
+                assert_eq!(fast.pos, slow.pos);
+                assert_eq!(actual, expected, "start={start} count={count}");
+            }
+        }
     }
 
     #[test]
