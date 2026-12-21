@@ -159,19 +159,25 @@ fn pipeline_keys() {
         "3f88bd2a41c58cf2603f4537b4f6b412052103f0639891dc9adc1b25206f0fc0",
     );
     // Stage selection, shared SRVs and descriptor flags affect the serialized
-    // root even before the first root parameter is pushed. Start at fn build(
-    // because HostPipeline::new intentionally routes only the two NVIDIA
-    // sun-tile compute shaders to lean=true without altering fn build or any
-    // other pipeline's root signature or blob key.
+    // root even before the first root parameter is pushed. The two sun-tile
+    // compute shaders select their initial lean stages before entering build.
+    // Include the deferred table pointers as well as the six build sites.
+    // root_tables_serialize_like_boxed_ranges compares the resulting bytes
+    // with the v0.7.2 layout on both sides of the inline capacity.
     pin(
         "root signature and blob inputs",
         [
             section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
             section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
+            section(
+                HOST,
+                "struct RootParameters {",
+                "/// Retry only an invalid layout",
+            ),
             section(HOST, "fn build(", "let make = |desc:"),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "166e4234f6dee1ad79e7d08bcb762b7b6fb540ba45a82ca0430f1d6720b3ec29",
+        "ed532260f8c3c5f636bed7108f3b0b7db27b7f6b7b32a3737e54d63aefa8c401",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.
