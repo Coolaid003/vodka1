@@ -72,6 +72,11 @@ impl SizeCache {
 
 static LATEST: Mutex<SizeCache> = Mutex::new(SizeCache { entries: Vec::new() });
 
+#[cfg(test)]
+pub(super) fn bind_for_test(bound: Bound) {
+    LATEST.lock().unwrap().record(bound);
+}
+
 pub(super) fn reset(keep_frame: Option<u64>) {
     LATEST.lock().unwrap_or_else(|e| e.into_inner()).reset(keep_frame);
 }

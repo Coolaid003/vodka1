@@ -46,6 +46,10 @@ static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 // Only the dispatch that saw a stale G-buffer may use the menu pass.
 // A different recording thread may be gathering its own guides.
 thread_local! {
+    #[cfg(test)]
+    static TEST_RR_AVAILABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    static TEST_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STALE_GAP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 const PLAIN_GAP_MOST: u64 = 3600;
@@ -133,7 +137,10 @@ pub fn asked() -> bool {
 }
 
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    let available = crate::dlss::rr_available;
+    #[cfg(test)]
+    let available = || TEST_RR_AVAILABLE.get() || available();
+    asked() && available() && !GIVEN_UP.load(Relaxed)
 }
 
 pub fn status() -> String {
@@ -571,6 +578,8 @@ fn prepared_texture(
     held: &mut Vec<crate::resource::Held>,
     least: [u32; 2],
 ) -> Result<ID3D12Resource, String> {
+    #[cfg(test)]
+    TEST_PREPARATIONS.set(TEST_PREPARATIONS.get() + 1);
     let Some(pinned) = crate::resource::held_texture(resource) else {
         return Err(format!("{name}: texture released"));
     };
@@ -835,6 +844,45 @@ mod tests {
         assert!(!plain_for(true, 1, Some(5)));
         assert!(!plain_for(true, 0, Some(5)));
         assert!(!plain_for(false, 2, Some(5)));
+    }
+
+    #[test]
+    fn gather_skips_texture_preparation_only_on_refusal() {
+        if crate::descriptor::stage::run_isolated_with(
+            "rr::tests::gather_skips_texture_preparation_only_on_refusal",
+            |cmd| { cmd.env("LARP_RR_GBUFFER", BUILT_IN); },
+        ) {
+            return;
+        }
+        let list = crate::host::host().expect("D3D12 device").new_list().unwrap();
+        let render = [16, 16];
+        let now = crate::queue::presented() + 1;
+        ASKED_OVERRIDE.store(2, Relaxed);
+        TEST_RR_AVAILABLE.set(true);
+        // Null addresses make the first preparation fail safely. Both paths
+        // return None, so check the work they did, not just the result.
+        let bind = |frame| gbuffer::bind_for_test(gbuffer::Bound {
+            frame, size: render, slots: [0; 6].into_iter().collect(),
+        });
+        bind(now + 1);
+        assert!(gather(&list, render, FFX_HDR, None, None, |_| {
+            panic!("an out-of-window binding must not reach the refusal lookup")
+        }).is_none());
+
+        bind(now);
+        for (refused, expected) in [(true, 0), (false, 1)] {
+            let before = FELL_BACK.load(Relaxed);
+            let mut lookup = None;
+            TEST_PREPARATIONS.set(0);
+            let guides = gather(&list, render, FFX_HDR, None, None, |packed| {
+                lookup = Some(packed);
+                refused
+            });
+            assert!(guides.is_none());
+            assert_eq!(lookup, Some(true));
+            assert_eq!(TEST_PREPARATIONS.get(), expected);
+            assert_eq!(FELL_BACK.load(Relaxed), before + 1);
+        }
     }
 
     #[test]
