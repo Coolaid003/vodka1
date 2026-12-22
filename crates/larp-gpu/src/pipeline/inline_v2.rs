@@ -767,14 +767,16 @@ pub(super) fn try_pair<T>(shaders: &[Arc<Shader>], build: impl FnOnce(&[Arc<Shad
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Variant storage changed pipeline.rs outside inline_cs. The legacy
+    // key covers the parent file, so existing v1 variants warm again.
     #[test]
     fn legacy_v1_fingerprint() {
         assert_eq!(
             legacy_pass().to_hex().as_str(),
             if include_str!("../pipeline.rs").contains("\r\n") {
-                "132debd2d2b73f6eed995268295d82ad271b02f9d297ac87bd41eb5322460754"
+                "878a5e31ab1fa197aaad6581673a2033e6249bb0e9706ba4d7e34f30105a67d7"
             } else {
-                "2ebcfeb20d3a289478bd2821699bcedeba3cfb8d6bbb940eb7219c3ad381c42b"
+                "5ec02b84d0b59a8e0801bb11f1811f1b1e83e1470281b6c66764b31e751b2e7b"
             }
         );
     }
