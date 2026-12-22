@@ -1325,7 +1325,7 @@ fn multi_order_pack(
     let n = ones.len();
     let mut candidates = Vec::new();
     let mut run = |order: &[usize], hinted: bool| -> (Vec<u64>, Heaps) {
-        let mut placed: Heaps = vec![Vec::new(); heaps_n];
+        let mut placed: Heaps = fallback.1.iter().map(|heap| Vec::with_capacity(heap.len())).collect();
         let mut offsets = vec![0u64; n];
         for &i in order {
             let one = &ones[i];
