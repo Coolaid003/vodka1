@@ -329,6 +329,9 @@ impl File {
     }
 
     fn reader(&self) -> &std::fs::File {
+        if crate::modules::files::safe_storage() {
+            return &self.file;
+        }
         let (slot, count) = READER_SLOT.get();
         let slots = self
             .slots
@@ -742,6 +745,11 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// Safe storage keeps burst workers off. An explicit count still wins.
+fn safe_workers(explicit: Option<usize>) -> usize {
+    explicit.unwrap_or(4).clamp(1, 64)
+}
+
 // Two primaries by default kept camera transitions smooth on 6C/12T
 // even on the first cache miss. Keep up to two below-normal helpers
 // within the same RAM/CPU budget. Dedicated background pools and explicit
@@ -846,7 +854,16 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|n| n.trim().parse::<usize>().ok());
-        let (workers, burst) = worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2);
+        let (workers, burst) = if crate::modules::files::safe_storage() {
+            let workers = safe_workers(explicit);
+            tracing::info!(
+                workers,
+                "dstorage: safe storage mode (LARP_DSTORAGE_SAFE=1): shared file handles, no burst workers"
+            );
+            (workers, 0)
+        } else {
+            worker_pool(ram_gib, parallelism, ecores, explicit, policy.topology_v2)
+        };
         let guard = starvation_guard(
             std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok().as_deref(),
             parallelism,
@@ -2406,7 +2423,12 @@ fn read_exact_with(
                     return Err((done, from_win32(&error)));
                 }
             }
-            Err(error) => return Err((done, from_win32(&error))),
+            Err(error) => {
+                if let Some(code) = error.raw_os_error() {
+                    crate::modules::files::abort_if_storage_gone(code as u32);
+                }
+                return Err((done, from_win32(&error)));
+            }
         }
     }
     Ok(())
@@ -2529,6 +2551,23 @@ mod queue_tests {
         assert_eq!(full, [0xA5; 4]);
         zero_rest(&mut full, 9);
         assert_eq!(full, [0xA5; 4]);
+    }
+
+    #[test]
+    fn storage_gone_codes_are_the_vanished_device_errors() {
+        assert!(crate::modules::files::storage_gone(433));
+        assert!(crate::modules::files::storage_gone(1167));
+        assert!(!crate::modules::files::storage_gone(5));
+        assert!(!crate::modules::files::storage_gone(21));
+        assert!(!crate::modules::files::storage_gone(1117));
+    }
+
+    #[test]
+    fn safe_storage_workers_default_to_four_and_honor_an_explicit_count() {
+        assert_eq!(safe_workers(None), 4);
+        assert_eq!(safe_workers(Some(12)), 12);
+        assert_eq!(safe_workers(Some(0)), 1);
+        assert_eq!(safe_workers(Some(100)), 64);
     }
 
     #[test]
@@ -4032,15 +4071,43 @@ mod queue_tests {
         let file = File::new(std::fs::File::open(&path).unwrap(), None);
         std::thread::scope(|scope| {
             let worker = |slot| {
-                READER_SLOT.set((slot, 2));
-                let reader = file.reader();
-                assert!(std::ptr::eq(reader, file.reader()));
-                assert_ne!(reader.as_raw_handle(), file.file.as_raw_handle());
-                reader.as_raw_handle() as usize
+                crate::modules::files::with_safe_storage(false, || {
+                    READER_SLOT.set((slot, 2));
+                    let reader = file.reader();
+                    assert!(std::ptr::eq(reader, file.reader()));
+                    assert_ne!(reader.as_raw_handle(), file.file.as_raw_handle());
+                    reader.as_raw_handle() as usize
+                })
             };
             let first = scope.spawn(move || worker(0));
             let second = scope.spawn(move || worker(1));
             assert_ne!(first.join().unwrap(), second.join().unwrap());
+        });
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn safe_storage_slots_use_the_original_archive_handle() {
+        use std::os::windows::io::AsRawHandle;
+        let path = std::env::temp_dir()
+            .join(format!("larp-dstorage-safe-pool-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let file = File::new(std::fs::File::open(&path).unwrap(), None);
+        std::thread::scope(|scope| {
+            let worker = |slot| {
+                crate::modules::files::with_safe_storage(true, || {
+                    READER_SLOT.set((slot, 2));
+                    let reader = file.reader();
+                    assert!(std::ptr::eq(reader, file.reader()));
+                    assert!(std::ptr::eq(reader, &file.file));
+                    assert_eq!(reader.as_raw_handle(), file.file.as_raw_handle());
+                });
+            };
+            let first = scope.spawn(move || worker(0));
+            let second = scope.spawn(move || worker(1));
+            first.join().unwrap();
+            second.join().unwrap();
         });
         drop(file);
         std::fs::remove_file(path).unwrap();

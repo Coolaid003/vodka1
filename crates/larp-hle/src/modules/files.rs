@@ -16,7 +16,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Globalization::{CP_ACP, MultiByteToWideChar};
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
@@ -36,6 +36,62 @@ macro_rules! host {
     }};
 }
 pub(crate) use host;
+
+/// `LARP_DSTORAGE_SAFE=1`: keep DirectStorage on shared file handles and stop
+/// if an archive read finds the disk gone. Title `ReadFile`/`fread` stay
+/// concurrent so textures can still stream. Used on machines whose NVMe
+/// controller resets under the default reopened-handle path.
+pub(crate) fn safe_storage() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = SAFE_OVERRIDE.with(|value| value.get()) {
+        return forced;
+    }
+    static SAFE: OnceLock<bool> = OnceLock::new();
+    *SAFE.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_SAFE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SAFE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Force `safe_storage()` on this thread for one test.
+#[cfg(test)]
+pub(crate) fn with_safe_storage<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SAFE_OVERRIDE.with(|value| value.set(self.0));
+        }
+    }
+    let previous = SAFE_OVERRIDE.with(|value| value.replace(Some(on)));
+    let _restore = Restore(previous);
+    f()
+}
+
+/// Win32 codes that mean the volume or device is gone.
+/// `ERROR_NOT_READY` (21) and `ERROR_IO_DEVICE` (1117) are left out: those can
+/// be a spinning disk, a bad sector, or a brief cable fault.
+pub(crate) fn storage_gone(code: u32) -> bool {
+    matches!(code, 433 | 1167)
+}
+
+/// In safe storage mode, stop a DirectStorage archive read instead of
+/// retrying into a vanished disk. Title `ReadFile` is left alone: that
+/// path covers unrelated handles, and this switch is about archive I/O.
+pub(crate) fn abort_if_storage_gone(code: u32) {
+    if safe_storage() && storage_gone(code) {
+        tracing::error!(
+            code,
+            "storage device disappeared; stopping instead of retrying reads"
+        );
+        std::process::abort();
+    }
+}
 
 /// Mounted drives: upper-case letter and host root (UTF-16, no trailing
 /// separator except at a drive root, no NUL).

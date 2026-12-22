@@ -518,7 +518,10 @@ fn read_aligned(reader: &std::fs::File, out: &mut [u8], offset: u64) -> Option<(
 
 #[cold]
 fn read_retry(file: &std::fs::File, out: &mut [u8], offset: u64) -> Result<(), (usize, HRESULT)> {
-    if let Some(reader) = reopen_uncached(file)
+    // Safe mode keeps the original archive handle. The default retry still
+    // reopens for unbuffered I/O after a failed decode.
+    if !crate::modules::files::safe_storage()
+        && let Some(reader) = reopen_uncached(file)
         && read_aligned(&reader, out, offset).is_some()
     {
         return Ok(());
@@ -777,7 +780,12 @@ pub(super) mod tests {
             bytes: request.source_size,
         };
         let cacheable = expected.is_ok() && missing == 0 && first_read.is_none();
-        let out = compare(request, key, expected, cacheable);
+        // These fixtures inject a damaged first read through the pooled
+        // reopened handle. Keep that default retry path even if the process
+        // was started with LARP_DSTORAGE_SAFE=1.
+        let out = crate::modules::files::with_safe_storage(false, || {
+            compare(request, key, expected, cacheable)
+        });
         drop(file);
         if first_read.is_some() {
             std::fs::remove_file(alternate).unwrap();
@@ -827,6 +835,20 @@ pub(super) mod tests {
         assert_eq!(&buf, b"record");
         drop(file);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn safe_storage_retry_reads_the_original_handle() {
+        crate::modules::files::with_safe_storage(true, || {
+            let path = std::env::temp_dir().join(format!("larp-safe-retry-{}.rpf", std::process::id()));
+            std::fs::write(&path, b"prefix-record").unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let mut buf = [0; 6];
+            assert_eq!(read_retry(&file, &mut buf, 7), Ok(()));
+            assert_eq!(&buf, b"record");
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+        });
     }
 
     #[test]
