@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -32,6 +32,7 @@ pub const E_ABORT: HRESULT = 0x8000_4004_u32 as i32;
 const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
 pub const E_NOT_SUFFICIENT_BUFFER: HRESULT = 0x8007_007A_u32 as i32;
 pub const E_ILLEGAL_METHOD_CALL: HRESULT = 0x8000_000E_u32 as i32;
 
@@ -149,27 +150,6 @@ impl QueueAccounting {
         }
         term.outstanding += 1;
         Some(WorkGuard(Some(Arc::clone(self))))
-    }
-
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
     }
 
     fn take_ready_termination_callbacks(
@@ -448,6 +428,112 @@ impl Pool {
     }
 }
 
+/// A task that is not due yet. Like the submission itself, it keeps its queue
+/// open until it is delivered.
+struct Delayed {
+    queue: Arc<Queue>,
+    port: u32,
+    task: ScheduledTask,
+}
+
+impl Delayed {
+    fn deliver(self) {
+        if let Err(task) = self.queue.deliver(self.port, self.task) {
+            task.run(true);
+        }
+    }
+}
+
+/// Delayed callbacks, all on one thread that sleeps until the next is due.
+/// Delivery can run title code (monitors, an immediate port's task), so it
+/// goes to the pool and never holds up another queue's callback.
+struct Timer {
+    state: Mutex<TimerState>,
+    changed: Condvar,
+}
+
+struct TimerState {
+    /// By deadline, then by order of submission.
+    waiting: BTreeMap<(Instant, u64), Delayed>,
+    submitted: u64,
+    running: bool,
+}
+
+static TIMER: Timer = Timer {
+    state: Mutex::new(TimerState {
+        waiting: BTreeMap::new(),
+        submitted: 0,
+        running: false,
+    }),
+    changed: Condvar::new(),
+};
+
+impl Timer {
+    /// Returns the task if its queue was terminated, or if the timer's thread
+    /// cannot be started.
+    fn submit(&'static self, deadline: Instant, delayed: Delayed) -> Result<(), (Delayed, HRESULT)> {
+        let mut state = lock(&self.state);
+        // Termination sets its flag before it drains, so a task is either
+        // refused here or drained there.
+        if delayed.task.is_canceled() {
+            return Err((delayed, E_ABORT));
+        }
+        if !state.running {
+            let thread = std::thread::Builder::new().spawn(move || {
+                larp_tracy::thread_name("xasync: timer");
+                super::placement::title_thread();
+                self.run()
+            });
+            if thread.is_err() {
+                return Err((delayed, E_OUTOFMEMORY));
+            }
+            state.running = true;
+        }
+        let key = (deadline, state.submitted);
+        state.submitted += 1;
+        state.waiting.insert(key, delayed);
+        let first = state.waiting.first_key_value().is_some_and(|(k, _)| *k == key);
+        drop(state);
+        if first {
+            self.changed.notify_one();
+        }
+        Ok(())
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let drained: Vec<_> = lock(&self.state)
+            .waiting
+            .extract_if(.., |_, delayed| delayed.task.belongs_to(accounting))
+            .collect();
+        drained.into_iter().map(|(_, delayed)| delayed.task).collect()
+    }
+
+    fn run(&self) {
+        let mut state = lock(&self.state);
+        loop {
+            let Some((&(deadline, _), _)) = state.waiting.first_key_value() else {
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                state = self
+                    .changed
+                    .wait_timeout(state, left)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            let due = state.waiting.pop_first();
+            drop(state);
+            if let Some((_, delayed)) = due {
+                background_or_inline(Box::new(move || delayed.deliver()));
+            }
+            state = lock(&self.state);
+        }
+    }
+}
+
 #[derive(Default)]
 struct TermState {
     terminated: bool,
@@ -514,17 +600,16 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            let delayed = Delayed {
+                queue: self.clone(),
+                port,
+                task: scheduled,
+            };
+            if let Err((delayed, error)) = TIMER.submit(deadline, delayed) {
+                drop(delayed);
+                return error;
+            }
         }
         S_OK
     }
@@ -565,6 +650,7 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(TIMER.drain_for(&self.accounting));
         pending
     }
 }
@@ -2107,6 +2193,131 @@ mod tests {
             XTaskQueueSubmitDelayedCallback(q, WORK, 0, raw_ctx, Some(delayed_cb)),
             E_ABORT
         );
+        XTaskQueueCloseHandle(q);
+    }
+
+    fn process_threads() -> usize {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut count = 0;
+        // SAFETY: a snapshot of our own, walked with a sized entry.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            let mut more = Thread32First(snapshot, &mut entry);
+            while more != 0 {
+                count += usize::from(entry.th32OwnerProcessID == std::process::id());
+                more = Thread32Next(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        count
+    }
+
+    extern "system" fn count_canceled(ctx: *mut c_void, canceled: bool) {
+        // SAFETY: the test keeps the counters until its queue is terminated.
+        let counts = unsafe { &*ctx.cast::<[AtomicUsize; 2]>() };
+        counts[usize::from(canceled)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn delayed_callbacks_share_one_thread_and_terminate_only_their_queue() {
+        let (q, other) = (manual_queue(), manual_queue());
+        let counts: [AtomicUsize; 2] = Default::default();
+        let context = std::ptr::from_ref(&counts).cast_mut().cast();
+        let before = process_threads();
+        for i in 0..400 {
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, 60_000 + i, context, Some(count_canceled)),
+                S_OK
+            );
+        }
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(other, WORK, 60_000, context, Some(count_canceled)),
+            S_OK
+        );
+        // Tests running beside this one start threads of their own.
+        let started = process_threads().saturating_sub(before);
+        assert!(started < 200, "{started} threads for 401 delayed callbacks");
+        assert_eq!(XTaskQueueTerminate(q, true, std::ptr::null_mut(), None), S_OK);
+        assert_eq!(counts[1].load(Ordering::Relaxed), 400);
+        assert_eq!(XTaskQueueTerminate(other, true, std::ptr::null_mut(), None), S_OK);
+        assert_eq!(counts[1].load(Ordering::Relaxed), 401);
+        assert_eq!(counts[0].load(Ordering::Relaxed), 0);
+        XTaskQueueCloseHandle(q);
+        XTaskQueueCloseHandle(other);
+    }
+
+    #[test]
+    fn an_earlier_deadline_overtakes_a_later_one_and_neither_is_early() {
+        extern "system" fn stamp(ctx: *mut c_void, canceled: bool) {
+            assert!(!canceled);
+            // SAFETY: the test dispatches while the cell lives.
+            unsafe { &*ctx.cast::<Mutex<Option<Instant>>>() }
+                .lock()
+                .unwrap()
+                .replace(Instant::now());
+        }
+        let q = manual_queue();
+        let times: [Mutex<Option<Instant>>; 2] = Default::default();
+        let start = Instant::now();
+        for (slot, delay) in [(0, 300), (1, 40)] {
+            let context = std::ptr::from_ref(&times[slot]).cast_mut().cast();
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(q, WORK, delay, context, Some(stamp)),
+                S_OK
+            );
+        }
+        assert!(XTaskQueueDispatch(q, WORK, 5_000));
+        assert!(times[0].lock().unwrap().is_none());
+        assert!(times[1].lock().unwrap().unwrap() - start >= Duration::from_millis(40));
+        assert!(XTaskQueueDispatch(q, WORK, 5_000));
+        assert!(times[0].lock().unwrap().unwrap() - start >= Duration::from_millis(300));
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn a_delayed_callback_that_blocks_does_not_hold_up_another_queue() {
+        extern "system" fn block(ctx: *mut c_void, _: bool) {
+            // SAFETY: the test holds the gate until this returns.
+            drop(lock(unsafe { &*ctx.cast::<Mutex<()>>() }));
+        }
+        let mut immediate = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(3, 3, &mut immediate), S_OK);
+        let q = manual_queue();
+        let gate = Mutex::new(());
+        let held = lock(&gate);
+        let counts: [AtomicUsize; 2] = Default::default();
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                immediate,
+                WORK,
+                1,
+                std::ptr::from_ref(&gate).cast_mut().cast(),
+                Some(block)
+            ),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(
+                q,
+                WORK,
+                30,
+                std::ptr::from_ref(&counts).cast_mut().cast(),
+                Some(count_canceled)
+            ),
+            S_OK
+        );
+        assert!(XTaskQueueDispatch(q, WORK, 5_000));
+        assert_eq!(counts[0].load(Ordering::Relaxed), 1);
+        drop(held);
+        assert_eq!(XTaskQueueTerminate(immediate, true, std::ptr::null_mut(), None), S_OK);
+        XTaskQueueCloseHandle(immediate);
         XTaskQueueCloseHandle(q);
     }
 
