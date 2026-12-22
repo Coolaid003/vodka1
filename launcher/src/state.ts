@@ -1,8 +1,10 @@
+import type { Achievements } from './api/achievements'
 import type { DiagnosticStatus } from './api/diagnostics'
 import type { CurrentSaves, SaveBackup } from './api/saves'
 import { type ModList } from './mods'
 import { ShaderStats } from './shaderStats'
 import {
+  type AchievementFilter,
   type Bindings,
   type BindingsPayload,
   type Bootstrap,
@@ -109,6 +111,12 @@ class LauncherState {
   telemetry: LiveTelemetry = { startedAt: null, fps: null, frameMs: null }
   shaderStats = new ShaderStats()
   shaderResult: { interrupted: boolean; notice?: LauncherState['notice'] } | undefined
+  achievements: Achievements | undefined
+  achievementsError: string | undefined
+  achievementsRequest = 0
+  achievementsFilter: AchievementFilter = 'all'
+  achievementsSearch = ''
+  achievementsRevealed = false
   mods: ModList | undefined
   modsBusy = false
   modsRequest = 0

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod achievements;
 mod benchmark;
 mod bindings;
 mod budget;
@@ -1065,6 +1066,7 @@ fn main() {
             save_import::commands::preview_save_import,
             save_import::commands::import_save_slots,
             save_import::commands::open_saves_folder,
+            achievements::get_achievements,
         ])
         .run(tauri::generate_context!())
         .expect("VODKA Launcher failed to start");

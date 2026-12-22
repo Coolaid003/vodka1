@@ -27,6 +27,7 @@ import {
   updateShaderDrawer,
 } from './pages/play'
 import { refreshSaveSources } from './pages/saves'
+import { refreshAchievements, searchAchievements } from './pages/achievements'
 import {
   selectSettingsSection,
   drawSettingsTabContent,
@@ -325,6 +326,8 @@ function wireEvents(): void {
     } else if (target.id === 'setting-search') {
       state.search = target.value
       redrawFilteredSettings()
+    } else if (target.id === 'achievements-search') {
+      searchAchievements(target.value)
     } else if (target.dataset.slider) {
       const key = target.dataset.slider
       const idx = Number.parseInt(target.value, 10)
@@ -546,6 +549,7 @@ function handleProcessStatus(payload: DiagnosticStatus): void {
     if (!hasSummary) showProcessResult(state.process)
     if (state.process.kind === 'play') {
       if (state.tab === 'Saves') void refreshSaveSources()
+      if (state.tab === 'Achievements') void refreshAchievements()
       void refreshSettings()
       void refreshBindings()
     }

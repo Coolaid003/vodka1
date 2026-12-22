@@ -1,5 +1,6 @@
 //! System dialogs a title opens (XGameUi). A profile card has nothing to
-//! show and closes at once. Text entry opens a small host dialog (title,
+//! show and closes at once. The achievements are VODKA's own page
+//! (`crate::achievements`). Text entry opens a small host dialog (title,
 //! description, default text, the length limit) on a thread of its own and
 //! completes the call with what the user typed, or as cancelled (`E_ABORT`)
 //! when the dialog is dismissed or cannot open.
@@ -33,6 +34,7 @@ pub const INTERFACES: &[Interface] = &[(PROVIDER, IID_2026, &OBJECT)];
 type This = *const Object;
 
 static PROFILE: u8 = 0;
+static ACHIEVEMENTS: u8 = 0;
 static TEXT: u8 = 0;
 
 extern "system" fn profile_card_async(
@@ -47,6 +49,27 @@ extern "system" fn profile_card_async(
 extern "system" fn profile_card_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
     xasync::XAsyncGetResult(block, (&raw const PROFILE).cast(), 0, none, none.cast())
+}
+
+/// Shows VODKA's achievements page. The call is done at once, as a profile
+/// card's: the page takes the input itself until it is closed. With
+/// achievements off it is not there, as before.
+extern "system" fn achievements_async(
+    this: This,
+    block: *mut AsyncBlock,
+    _user: *const c_void,
+    title: u32,
+) -> HRESULT {
+    if !crate::achievements::enabled() {
+        return missing::<9>(this);
+    }
+    tracing::debug!(title = format_args!("{title:#x}"), "achievements: the title asks for the page");
+    crate::achievements::open_page();
+    xasync::finished(block, (&raw const ACHIEVEMENTS).cast(), S_OK)
+}
+extern "system" fn achievements_result(_: This, block: *mut AsyncBlock) -> HRESULT {
+    let none = std::ptr::null_mut();
+    xasync::XAsyncGetResult(block, (&raw const ACHIEVEMENTS).cast(), 0, none, none.cast())
 }
 
 /// The title treats `E_ABORT` as cancelled and goes on; any
@@ -231,8 +254,8 @@ static VTABLE: Methods<20> = Methods([
     missing::<6> as *const (),        // 0x30
     profile_card_async as *const (),  // 0x38
     profile_card_result as *const (), // 0x40
-    missing::<9> as *const (),        // 0x48 achievements
-    missing::<10> as *const (),       // 0x50
+    achievements_async as *const (),  // 0x48
+    achievements_result as *const (), // 0x50
     missing::<11> as *const (),       // 0x58 player picker
     missing::<12> as *const (),       // 0x60
     missing::<13> as *const (),       // 0x68
