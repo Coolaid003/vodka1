@@ -434,12 +434,23 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
 }
 
 fn guest_code(tail: &str) -> Option<i32> {
-    if !crate::platform::WRAPPED {
-        return None;
+    crate::platform::WRAPPED.then(|| reported_code(tail)).flatten()
+}
+
+/// Whether the child ended with `full`. A Linux runner passes on only the
+/// low byte of the guest's status.
+pub(super) fn exited_with(code: Option<i32>, full: u32, wrapped: bool) -> bool {
+    code.is_some_and(|code| code as u32 == full || wrapped && code as u32 == full & 0xff)
+}
+
+/// The status the guest ended with, by its own report.
+fn reported_code(tail: &str) -> Option<i32> {
+    let header = tail.lines().next()?;
+    // d3d12x::host_gpu_failed always exits with DEVICE_REMOVED.
+    if header.starts_with("larp: host GPU failure: ") {
+        return Some(0x887A_0005_u32 as i32);
     }
-    let token = tail
-        .lines()
-        .next()?
+    let token = header
         .strip_prefix("unhandled exception 0x")?
         .split_whitespace()
         .next()?;
@@ -451,6 +462,27 @@ fn guest_code(tail: &str) -> Option<i32> {
 #[cfg(test)]
 mod primary_tests {
     use super::*;
+
+    #[test]
+    fn a_gpu_failure_behind_a_linux_runner_keeps_its_code() {
+        let tail = "larp: host GPU failure: device removed while checking relay fences; device removed: 0x887A0005; no debug layer messages";
+        let code = reported_code(tail);
+        assert_eq!(code, Some(0x887A_0005_u32 as i32));
+        // It used to read "Play ended with exit code 5 (0x00000005)".
+        assert!(diagnose_run(Kind::Play, code, None, tail).starts_with("GPU failure (0x887A0005)"));
+        assert_eq!(
+            reported_code("unhandled exception 0xc0000005 at a.dll+0x1"),
+            Some(0xC000_0005_u32 as i32)
+        );
+        assert_eq!(reported_code("title said: larp: host GPU failure: x"), None);
+        assert_eq!(reported_code(""), None);
+
+        const BREAK: u32 = 0x8000_0003;
+        assert!(exited_with(Some(BREAK as i32), BREAK, false));
+        assert!(exited_with(Some(3), BREAK, true));
+        assert!(!exited_with(Some(3), BREAK, false));
+        assert!(!exited_with(Some(5), BREAK, true) && !exited_with(None, BREAK, true));
+    }
 
     #[test]
     fn primary_exception_reads_only_the_last_unhandled_header() {
