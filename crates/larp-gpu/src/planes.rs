@@ -304,8 +304,8 @@ pub(crate) fn aspect_viewport_for(buf: [u32; 2], client: [u32; 2]) -> Option<D3D
 /// pixels shown in the monitor's `client` area, in buffer pixels. A buffer
 /// of the picture's own size keeps [`aspect_viewport_for`]. Otherwise the
 /// buffer is the monitor's client area (see [`buffer_size_for`]): the
-/// picture keeps its aspect, is drawn at its own size where it fits and is
-/// centred; the rest stays black. `None` when the picture's aspect matches
+/// picture is scaled to fit with its aspect kept and is centred; the rest
+/// stays black. `None` when the picture's aspect matches
 /// the client area: the whole buffer.
 pub(crate) fn picture_viewport_for(picture: [u32; 2], buffer: [u32; 2], client: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     if picture == buffer {
