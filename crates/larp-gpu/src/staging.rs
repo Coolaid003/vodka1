@@ -99,6 +99,8 @@ pub(crate) struct Staging<B = ID3D12Resource> {
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    /// After two small dedicated uploads, probe once per eight misses.
+    small_dedicated: u8,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -156,11 +158,21 @@ impl<B> Staging<B> {
             let tails = *TAILS
                 .get_or_init(|| std::env::var_os("LARP_UPLOAD_TAILS").is_some_and(|v| v == "1"));
             let Some(i) = self.next_arena(piece, crate::host::finished(), tails) else {
-                return Err(want(false));
+                // Reuse and busy tails still win. A single refusal may be
+                // transient, so only back off after a second one.
+                return Err(want(self.small_dedicated >= 2));
             };
             self.current = Some(i);
         }
         Ok(piece)
+    }
+
+    fn accepted_dedicated(&mut self, bytes: u64) {
+        // A larger request always needed its own buffer. It says nothing
+        // about arena availability, even if the caller now cuts less.
+        if bytes <= ARENA_PIECE_MOST {
+            self.small_dedicated = if self.small_dedicated == 8 { 1 } else { self.small_dedicated + 1 };
+        }
     }
 
     /// Submission `number` takes one piece of `arena`. Only the highest
@@ -220,7 +232,7 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, small_dedicated: 0, name, made }
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
@@ -245,11 +257,13 @@ impl Staging {
             if made.len < len {
                 return Err(made);
             }
+            self.accepted_dedicated(made.len);
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
         if len > ARENA_PIECE_MOST {
             return Err(made);
         }
+        self.small_dedicated = 0;
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
         let i = self.arenas.iter().position(Option::is_none).unwrap_or(self.arenas.len());
         if i == self.arenas.len() {
@@ -321,16 +335,21 @@ impl Want {
     }
 
     fn make_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
-        if self.own {
+        if self.len > ARENA_PIECE_MOST {
             return make(self);
         }
-        let dedicated = Self { own: true, ..self };
-        make(self).or_else(|| make(dedicated))
+        // During backoff still try the arena if the exact request fails.
+        let retry = Self { own: !self.own, ..self };
+        make(self).or_else(|| make(retry))
     }
 
     fn allocate(self) -> Option<Made> {
-        let host = host()?;
         let bytes = self.bytes();
+        #[cfg(test)]
+        if tests::refuse(bytes) {
+            return None;
+        }
+        let host = host()?;
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -353,6 +372,58 @@ pub(crate) struct Made {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static REFUSED: std::cell::RefCell<Option<Vec<u64>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn refuse(bytes: u64) -> bool {
+        REFUSED.with_borrow_mut(|log| {
+            let Some(log) = log else { return false };
+            log.push(bytes);
+            true
+        })
+    }
+
+    #[test]
+    fn ordinary_make_retries_the_exact_size_without_a_device() {
+        let mut staging = Staging::new("ordinary", |_, _| panic!("refused"));
+        let want = staging.prepare_cut(4099).unwrap_err();
+        REFUSED.set(Some(Vec::new()));
+        let result = want.make();
+        assert_eq!(REFUSED.take().unwrap(), [ARENA, 4099]);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn repeated_refusals_back_off_per_queue_and_probe_again() {
+        let mut staging = Staging::new("busy", |_, _| {});
+        for cut in 0..26 {
+            let mut attempts = Vec::new();
+            let want = staging.prepare_cut(17).unwrap_err();
+            let bytes = want.make_with(|request| {
+                attempts.push(request.bytes());
+                request.own.then_some(request.bytes())
+            }).unwrap();
+            if matches!(cut, 0 | 1 | 9 | 17 | 25) {
+                assert_eq!(attempts, [ARENA, 17]);
+            } else {
+                assert_eq!(attempts, [17]);
+            }
+            staging.accepted_dedicated(bytes);
+            staging.accepted_dedicated(ARENA_PIECE_MOST + 1);
+        }
+        let mut other = Staging::new("other", |_, _| {});
+        assert_eq!(other.prepare_cut(17).unwrap_err().bytes(), ARENA);
+        let mut attempts = Vec::new();
+        let want = staging.prepare_cut(17).unwrap_err();
+        let recovered = want.make_with(|request| {
+            attempts.push(request.bytes());
+            (!request.own).then_some(request.bytes())
+        });
+        assert_eq!(attempts, [17, ARENA]);
+        assert_eq!(recovered, Some(ARENA));
+    }
+
     fn arena(id: usize, left: u64, waiting: u32, sent_in: u64) -> Option<Arena<usize>> {
         Some(Arena {
             buffer: id,
@@ -367,6 +438,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 0, 0, 8), None, arena(2, 128, 1, 7), arena(3, 48, 0, 10)],
             current: Some(0),
+            small_dedicated: 0,
             name: "tail test",
             made: |_, _| {},
         };
@@ -389,6 +461,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![None, arena(1, 8, 0, 2), arena(2, 32, 0, 4), arena(3, 64, 0, 1), arena(4, 32, 1, 0)],
             current: None,
+            small_dedicated: 0,
             name: "tail selection",
             made: |_, _| {},
         };
@@ -406,6 +479,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 32, 1, 12)],
             current: None,
+            small_dedicated: 0,
             name: "tail test",
             made: |_, _| {},
         };
@@ -431,6 +505,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 0, 1, 0), arena(1, 16, 1, 0)],
             current: Some(0),
+            small_dedicated: 0,
             name: "tail test",
             made: |_, _| {},
         };
@@ -487,6 +562,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 16, 2, 0)],
             current: Some(0),
+            small_dedicated: 0,
             name: "current",
             made: |_, _| {},
         };
@@ -509,6 +585,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 1 << 20, 0, 1)],
             current: Some(0),
+            small_dedicated: 0,
             name: "restart",
             made: |_, _| {},
         };
@@ -532,6 +609,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 32, 0, 0)],
             current: Some(0),
+            small_dedicated: 0,
             name: "current",
             made: |_, _| {},
         };
@@ -550,6 +628,7 @@ mod tests {
         let mut staging = Staging {
             arenas: (0..=MAX_IDLE_ARENAS).map(|i| arena(i, 16, 0, 0)).collect(),
             current: Some(MAX_IDLE_ARENAS),
+            small_dedicated: 0,
             name: "current",
             made: |_, _| {},
         };
@@ -566,6 +645,7 @@ mod tests {
         let mut staging = Staging {
             arenas: vec![arena(0, 16, 0, 2), arena(1, 16, 1, 0)],
             current: Some(0),
+            small_dedicated: 0,
             name: "current",
             made: |_, _| {},
         };
@@ -604,6 +684,7 @@ mod tests {
                 None,
             ],
             current: Some(3),
+            small_dedicated: 0,
             name: "test upload",
             made: |_, _| {},
         };
