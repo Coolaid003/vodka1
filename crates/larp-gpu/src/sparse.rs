@@ -190,6 +190,26 @@ struct Entry {
     dead: bool,
 }
 
+/// Adjacent chunks can share a queue entry, but each can be reused
+/// independently before the idle interval expires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IdleRun {
+    since: u64,
+    id: u64,
+    first: u32,
+    last: u32,
+}
+
+fn queue_idle(idle: &mut VecDeque<IdleRun>, since: u64, id: u64, chunk: u32) {
+    if let Some(run) = idle.back_mut()
+        && run.id == id && run.since == since && run.last.checked_add(1) == Some(chunk)
+    {
+        run.last = chunk;
+    } else {
+        idle.push_back(IdleRun { since, id, first: chunk, last: chunk });
+    }
+}
+
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
 /// whose last user went (by that time, oldest first; one used again since is passed over), and
 /// buffers ended with chunks mapped.
@@ -197,7 +217,7 @@ struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
-    idle: VecDeque<(u64, u64, u32)>,
+    idle: VecDeque<IdleRun>,
     dead: Vec<u64>,
 }
 
@@ -479,8 +499,9 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
-            if idle.len() == 1 {
+            let wake = idle.is_empty();
+            queue_idle(idle, now, id, c);
+            if wake {
                 NEXT_IDLE_US.store(now, Ordering::Release);
             }
         } else {
@@ -544,24 +565,26 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if cutoff.is_none_or(|last| at > last) {
+        while let Some(&run) = idle.front() {
+            if cutoff.is_none_or(|last| run.since > last) {
                 break;
             }
             idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
+            let Some(e) = buffers.get_mut(&run.id).filter(|e| !e.dead) else { continue };
+            for c in run.first..=run.last {
+                if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(run.since)) {
+                    continue;
+                }
+                let Some(k) = e.chunks.remove(&c) else { continue };
+                idle_geometry |= e.class == Class::Geometry;
+                let tiles = (e.chunk / TILE) as u32;
+                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                back.push(k.tiles);
+                let class = e.class as usize;
+                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
-            let Some(k) = e.chunks.remove(&c) else { continue };
-            idle_geometry |= e.class == Class::Geometry;
-            let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-            back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -578,7 +601,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |run| run.since), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -736,26 +759,30 @@ pub(crate) mod idle_test {
                 HELD[Class::Geometry as usize].fetch_add(TILE, Ordering::Relaxed);
             }
         }
+        let both = buffer.span(0, 2 * TILE).unwrap();
+        send(host);
+        // Queue both together, then reuse the second through the unmap.
+        drop(both);
         let first = buffer.span(0, TILE).unwrap();
         let second = buffer.span(TILE, TILE).unwrap();
-        send(host);
         (buffer, first, second)
     }
 
     pub(crate) fn unmap_first(host: &Host, buffer: &Sparse, first: Span) {
         drop(first);
         let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
-        {
+        let latest = {
             let r = registry();
             assert!(!URGENT.load(Ordering::Acquire));
             assert!(r.to_map.is_empty() && r.dead.is_empty());
-            assert_eq!(r.idle.len(), 1);
-            let (at, id, chunk) = r.idle[0];
-            assert_eq!((id, chunk), (buffer.id, 0));
-            assert_eq!(oldest, at);
-        }
+            assert_eq!(r.idle.len(), 2);
+            assert_eq!(r.idle[0], IdleRun { since: oldest, id: buffer.id, first: 0, last: 1 });
+            let last = r.idle[1];
+            assert_eq!((last.id, last.first, last.last), (buffer.id, 0, 0));
+            last.since
+        };
         // Inject only the next non-urgent send's clock sample on this thread.
-        NOW.set(Some(oldest + NORMAL_IDLE_US));
+        NOW.set(Some(latest + NORMAL_IDLE_US));
         send(host);
         assert_eq!(NOW.take(), None, "missed the idle-only path");
         let r = registry();
@@ -769,6 +796,24 @@ pub(crate) mod idle_test {
 #[cfg(test)]
 mod tests {
     use super::{TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+
+    #[test]
+    fn idle_runs_preserve_order_gaps_and_repeated_chunks() {
+        use super::{VecDeque, queue_idle};
+        let mut idle = VecDeque::new();
+        let events = [
+            (1, 7, 0), (1, 7, 1), (1, 7, 2), (1, 7, 4), (1, 7, 4),
+            (1, 8, 5), (2, 8, 6), (2, 8, u32::MAX), (2, 8, 0), (2, 8, 1),
+        ];
+        for (since, id, chunk) in events {
+            queue_idle(&mut idle, since, id, chunk);
+        }
+        assert_eq!(idle.len(), 7);
+        let expanded: Vec<_> = idle.iter().flat_map(|r| {
+            (r.first..=r.last).map(|c| (r.since, r.id, c))
+        }).collect();
+        assert_eq!(expanded, events);
+    }
 
     #[test]
     fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
