@@ -903,9 +903,8 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// drain takes. Each lock is released before its arenas leave, and they
 /// leave on the release thread.
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
-    let Some(mut released) = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)) else {
-        return;
-    };
+    // A busy feed need not keep idle arenas in the other queues alive.
+    let mut released = trim_unlocked(&FEED, |feed| feed.staging.trim(finished, now)).unwrap_or_default();
     for shard in shards() {
         released.extend(trim_unlocked(shard, |shard| shard.staging.trim(finished, now)).unwrap_or_default());
     }
