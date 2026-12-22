@@ -3939,6 +3939,20 @@ mod closing {
         list: T,
     }
 
+    pub(super) struct Enqueued<T> {
+        ticket: Arc<Ticket<T>>,
+        retired: Option<Arc<Ticket<T>>>,
+    }
+
+    impl<T> Enqueued<T> {
+        pub(super) fn publish(self, mut state: std::sync::MutexGuard<'_, State<T>>) {
+            *state = State::Closing(self.ticket);
+            drop(state);
+            // Releasing another list's last reference can call into the driver.
+            drop(self.retired);
+        }
+    }
+
     struct Closer<T> {
         queue: Mutex<std::collections::VecDeque<Arc<Ticket<T>>>>,
         work: Condvar,
@@ -3965,7 +3979,13 @@ mod closing {
             }
         }
 
+        // Queue-only tests have no list state lock to release.
+        #[cfg(test)]
         fn enqueue(&self, list: &T) -> Option<Arc<Ticket<T>>> where T: Clone {
+            self.admit(list).map(|entry| entry.ticket)
+        }
+
+        fn admit(&self, list: &T) -> Option<Enqueued<T>> where T: Clone {
             let mut retired = None;
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.alive.load(Ordering::Acquire) {
@@ -3985,8 +4005,7 @@ mod closing {
             queue.push_back(ticket.clone());
             drop(queue);
             self.work.notify_one();
-            drop(retired); // The last list reference can call into the driver.
-            Some(ticket)
+            Some(Enqueued { ticket, retired })
         }
 
         fn run(&self, ticket: &Ticket<T>, close: impl FnOnce(&T) -> i32) -> bool {
@@ -4063,8 +4082,8 @@ mod closing {
 
     static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-    pub(super) fn enqueue(list: &ID3D12GraphicsCommandList) -> Option<Arc<Ticket<ID3D12GraphicsCommandList>>> {
-        closer()?.enqueue(list)
+    pub(super) fn enqueue(list: &ID3D12GraphicsCommandList) -> Option<Enqueued<ID3D12GraphicsCommandList>> {
+        closer()?.admit(list)
     }
 
     pub(super) fn join(ticket: &Ticket<ID3D12GraphicsCommandList>, owner: &HostList) {
@@ -4268,6 +4287,42 @@ mod closing {
             });
             assert_eq!(*order.borrow(), (0..=CAP).filter(|&i| i != middle).collect::<Vec<_>>());
             assert_eq!(c.join(&next, |_| unreachable!()), (Joined::Ready, 0));
+        }
+
+        #[test]
+        fn reclaimed_list_drops_after_publishing_and_unlocking() {
+            struct List(Box<dyn Fn() + Send + Sync>);
+            impl Drop for List {
+                fn drop(&mut self) { (self.0)(); }
+            }
+
+            let c = Arc::new(Closer::new());
+            let state = Arc::new(Mutex::new(State::Parked));
+            let released = Arc::new(AtomicBool::new(false));
+            let old = {
+                let closer = Arc::downgrade(&c);
+                let state = state.clone();
+                let released = released.clone();
+                Arc::new(List(Box::new(move || {
+                    assert!(closer.upgrade().unwrap().queue.try_lock().is_ok());
+                    assert!(matches!(*state.try_lock().unwrap(), State::Closing(_)));
+                    released.store(true, Ordering::Relaxed);
+                })))
+            };
+            let stolen = c.enqueue(&old).unwrap();
+            assert_eq!(c.join(&stolen, |_| 0), (Joined::Stolen, 0));
+            drop(stolen);
+            drop(old);
+
+            let live = Arc::new(List(Box::new(|| {})));
+            for _ in 1..CAP {
+                c.enqueue(&live).unwrap();
+            }
+            let guard = state.lock().unwrap();
+            let entry = c.admit(&live).unwrap();
+            assert!(!released.load(Ordering::Relaxed));
+            entry.publish(guard);
+            assert!(released.load(Ordering::Relaxed));
         }
 
         #[test]
@@ -14997,8 +15052,8 @@ impl HostList {
             return;
         }
         self.record_close();
-        if let Some(ticket) = closing::enqueue(&self.list) {
-            *state = closing::State::Closing(ticket);
+        if let Some(entry) = closing::enqueue(&self.list) {
+            entry.publish(state);
         } else {
             self.close_inline();
             PENDING_CLOSES.fetch_sub(1, Ordering::Relaxed);
