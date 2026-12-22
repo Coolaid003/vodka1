@@ -2656,12 +2656,16 @@ extern "system" fn settings_asked(manager: usize) -> u64 {
     original(manager)
 }
 
-// @0-afk620 #2700, adapted from @sanleesam #3217. Opt-in only. The
-// reserve assumes this is the sole grower and resets do not race appends.
-// Skipping also omits the flag at +0x33 and processing at +0x4f2ab60.
-// Both known callers ignore the return. This cannot repair prior damage.
+// @0-afk620 #2700, adapted from @sanleesam #3217. The title appends to a
+// fixed list of visible instances in two places and compares with its capacity
+// in neither: the record past the end replaces the list's end pointer with an
+// object's address, and the sort that follows runs through the title's memory.
+// The guard keeps both within the list. What does not fit is not drawn that
+// frame. On unless `LARP_INSTANCE_LIST_GUARD=0`; below capacity it changes nothing.
+// Skipping a single record also omits the flag at +0x33 and the processing at
+// +0x4f2ab60; both known callers ignore the return. This cannot repair prior damage.
 pub fn install_instance_list_guard(hash: &str, base: usize, size_of_image: usize) {
-    if std::env::var_os("LARP_INSTANCE_LIST_GUARD").is_some_and(|v| v == "1") {
+    if std::env::var_os("LARP_INSTANCE_LIST_GUARD").is_none_or(|v| v != "0") {
         instance_list::install(hash, base, size_of_image);
     }
 }
@@ -2670,50 +2674,54 @@ mod instance_list {
     use super::{AtomicU64, AtomicUsize, Ordering};
     use larp_game::hooks::InstanceList;
     use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU32;
     use std::time::Instant;
 
     const STRIDE: usize = 32;
-    const PERMITS: usize = 256;
     const CAPACITY: usize = 47_500;
+    const BATCH_STRIDE: usize = 16;
+    const BATCHES: usize = 5_500;
 
     #[derive(Clone, Copy)]
     struct Layout {
         add: usize,
+        add_batch: usize,
         first: usize,
         end_at: usize,
-        last: usize,
+        scan_end_at: usize,
+        batches_used: usize,
     }
 
     impl Layout {
         fn checked(base: usize, size: usize, list: InstanceList) -> Option<Self> {
             let image_end = base.checked_add(size)?;
             let add = base.checked_add(list.add.rva)?;
+            let add_batch = base.checked_add(list.add_batch.rva)?;
             let first = base.checked_add(list.first)?;
             let end_at = base.checked_add(list.end_at)?;
-            let span = end_at.checked_sub(first)?;
-            let capacity = span / STRIDE;
+            let batches = base.checked_add(list.batches)?;
+            let batches_used = base.checked_add(list.batches_used)?;
             if base == 0 || add.checked_add(list.add.entry.len())? > image_end
+                || add_batch.checked_add(list.add_batch.entry.len())? > image_end
                 || end_at.checked_add(size_of::<usize>())? > image_end
+                || batches_used.checked_add(size_of::<u32>())? > image_end
                 || !first.is_multiple_of(align_of::<usize>())
                 || !end_at.is_multiple_of(align_of::<AtomicUsize>())
-                || !span.is_multiple_of(STRIDE) || capacity != CAPACITY || capacity <= PERMITS
+                || !batches_used.is_multiple_of(align_of::<AtomicU32>())
+                || end_at.checked_sub(first)? != CAPACITY * STRIDE
+                || batches_used.checked_sub(batches)? != BATCHES * BATCH_STRIDE
             {
                 return None;
             }
-            let last = end_at.checked_sub(PERMITS.checked_mul(STRIDE)?)?;
-            Some(Self { add, first, end_at, last })
+            Some(Self { add, add_batch, first, end_at, scan_end_at: list.scan_end_at, batches_used })
         }
 
-        fn check_cursor(self, end: usize) -> Result<(), Refusal> {
-            let Self { first, last, end_at, .. } = self;
-            if !(first..last).contains(&end) || (end - first) % 32 != 0 {
-                return Err(if (last..=end_at).contains(&end) && (end - last).is_multiple_of(STRIDE) {
-                    Refusal::Capacity
-                } else {
-                    Refusal::Cursor
-                });
+        /// The records in the list, from its end pointer.
+        fn records(self, end: usize) -> Result<usize, Refusal> {
+            if !(self.first..=self.end_at).contains(&end) || !(end - self.first).is_multiple_of(STRIDE) {
+                return Err(Refusal::Cursor);
             }
-            Ok(())
+            Ok((end - self.first) / STRIDE)
         }
     }
 
@@ -2721,41 +2729,50 @@ mod instance_list {
     enum Refusal {
         Capacity,
         Cursor,
-        Permit,
     }
 
-    struct Permit<'a>(&'a AtomicUsize);
+    /// Places taken for appends that are under way. Each append adds its own
+    /// before it reads how full the list is, so whichever reads last counts
+    /// all others: those done are in the list, those under way are here (or
+    /// in both, which only errs towards refusing).
+    struct Claim<'a> {
+        under_way: &'a AtomicUsize,
+        places: usize,
+    }
 
-    impl<'a> Permit<'a> {
-        fn take(active: &'a AtomicUsize) -> Result<Self, Refusal> {
-            active.fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-                n.checked_add(1).filter(|&next| next <= PERMITS)
-            }).map_err(|_| Refusal::Permit)?;
-            Ok(Self(active))
+    impl<'a> Claim<'a> {
+        /// Up to `wanted` places of a list of `most`, at least one.
+        fn take(
+            under_way: &'a AtomicUsize, most: usize, wanted: usize, used: impl Fn() -> Result<usize, Refusal>,
+        ) -> Result<Self, Refusal> {
+            let mut places = wanted;
+            while places != 0 {
+                let others = under_way.fetch_add(places, Ordering::SeqCst);
+                let claim = Self { under_way, places };
+                let free = most.saturating_sub(used()?.saturating_add(others));
+                if free >= places {
+                    return Ok(claim);
+                }
+                drop(claim);
+                places = free;
+            }
+            Err(Refusal::Capacity)
         }
     }
 
-    impl Drop for Permit<'_> {
+    impl Drop for Claim<'_> {
         fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::Release);
+            self.under_way.fetch_sub(self.places, Ordering::SeqCst);
         }
     }
 
-    fn forward(
-        layout: Layout, active: &AtomicUsize, cursor: impl FnOnce() -> usize,
-        original: impl FnOnce(usize) -> usize, instance: usize,
-    ) -> Result<usize, Refusal> {
-        let _permit = Permit::take(active)?;
-        layout.check_cursor(cursor())?;
-        Ok(original(instance))
-    }
-
-    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+    static ADD: AtomicUsize = AtomicUsize::new(0);
+    static ADD_BATCH: AtomicUsize = AtomicUsize::new(0);
     static LAYOUT: OnceLock<Layout> = OnceLock::new();
-    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    static RECORDS_UNDER_WAY: AtomicUsize = AtomicUsize::new(0);
+    static BATCHES_UNDER_WAY: AtomicUsize = AtomicUsize::new(0);
     static CAPACITY_DROPS: AtomicU64 = AtomicU64::new(0);
     static CURSOR_DROPS: AtomicU64 = AtomicU64::new(0);
-    static PERMIT_DROPS: AtomicU64 = AtomicU64::new(0);
 
     fn log_due(next: &AtomicU64, now_ms: u64) -> bool {
         next.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |deadline| {
@@ -2763,39 +2780,81 @@ mod instance_list {
         }).is_ok()
     }
 
-    fn refused(reason: Refusal) -> usize {
+    fn left_out(reason: Refusal, records: usize) {
         let count = match reason {
             Refusal::Capacity => &CAPACITY_DROPS,
             Refusal::Cursor => &CURSOR_DROPS,
-            Refusal::Permit => &PERMIT_DROPS,
         };
-        count.fetch_add(1, Ordering::Relaxed);
+        count.fetch_add(records as u64, Ordering::Relaxed);
         static START: OnceLock<Instant> = OnceLock::new();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         if log_due(&NEXT, START.get_or_init(Instant::now).elapsed().as_millis() as u64) {
             tracing::warn!(
-                ?reason, capacity = CAPACITY_DROPS.load(Ordering::Relaxed),
+                ?reason, left_out = CAPACITY_DROPS.load(Ordering::Relaxed),
                 invalid_cursor = CURSOR_DROPS.load(Ordering::Relaxed),
-                permits = PERMIT_DROPS.load(Ordering::Relaxed),
-                "instance list: skipped an append"
+                "instance list: the title's list of visible objects is full, the rest is not drawn this \
+                 frame (lower Object distance)"
             );
         }
-        0
     }
 
+    /// The records in the list now.
+    fn records(layout: Layout) -> Result<usize, Refusal> {
+        // SAFETY: exact image, checked bounds and alignment; the title only
+        // changes this pointer with whole stores and locked instructions.
+        layout.records(unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::SeqCst))
+    }
+
+    /// In place of the append of one record.
     extern "system" fn add(instance: usize) -> usize {
-        let trampoline = ORIGINAL.load(Ordering::Acquire);
-        if trampoline == 0 {
-            return 0;
-        }
         let Some(&layout) = LAYOUT.get() else { return 0 };
-        // SAFETY: the loader published the displaced entry with this ABI.
-        let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(trampoline) };
-        forward(layout, &ACTIVE, || {
-            // SAFETY: exact image, checked bounds and alignment. The cursor
-            // is a pointer-sized atomic, sampled only while holding a permit.
-            unsafe { AtomicUsize::from_ptr(layout.end_at as *mut usize) }.load(Ordering::Acquire)
-        }, |arg| original(arg), instance).unwrap_or_else(refused)
+        match Claim::take(&RECORDS_UNDER_WAY, CAPACITY, 1, || records(layout)) {
+            Ok(_claim) => {
+                // SAFETY: the loader published the displaced entry with this
+                // ABI before the title's threads could reach this function.
+                let original: extern "system" fn(usize) -> usize =
+                    unsafe { std::mem::transmute(ADD.load(Ordering::Acquire)) };
+                original(instance)
+            }
+            Err(reason) => {
+                left_out(reason, 1);
+                0
+            }
+        }
+    }
+
+    /// In place of the append of what one visibility job found.
+    extern "system" fn add_batch(job: *const usize, batch: *mut u32) -> usize {
+        // SAFETY: as in `add`.
+        let original: extern "system" fn(*const usize, *mut u32) -> usize =
+            unsafe { std::mem::transmute(ADD_BATCH.load(Ordering::Acquire)) };
+        let Some(&layout) = LAYOUT.get() else { return original(job, batch) };
+        // SAFETY: the title's job and the batch on its stack, for this call.
+        // The title reads the same words first thing.
+        let (end_at, found) = unsafe { (*((*job + layout.scan_end_at) as *const usize), *batch.add(1)) };
+        if end_at != layout.end_at || found == 0 {
+            return original(job, batch);
+        }
+        let batches = || {
+            // SAFETY: as in `records`.
+            let used = unsafe { AtomicU32::from_ptr(layout.batches_used as *mut u32) };
+            Ok(used.load(Ordering::SeqCst) as usize)
+        };
+        let claims = Claim::take(&BATCHES_UNDER_WAY, BATCHES, 1, batches).and_then(|batch| {
+            Ok((batch, Claim::take(&RECORDS_UNDER_WAY, CAPACITY, found as usize, || records(layout))?))
+        });
+        let (kept, refusal) = match &claims {
+            Ok((_, records)) => (records.places as u32, Refusal::Capacity),
+            Err(Refusal::Capacity) => (0, Refusal::Capacity),
+            Err(Refusal::Cursor) => (0, Refusal::Cursor),
+        };
+        if kept < found {
+            left_out(refusal, (found - kept) as usize);
+            // SAFETY: the job's own batch; the title appends as many records as it says.
+            unsafe { *batch.add(1) = kept };
+        }
+        // With no records the title appends nothing.
+        original(job, batch)
     }
 
     pub(super) fn install(hash: &str, base: usize, size: usize) {
@@ -2807,25 +2866,35 @@ mod instance_list {
             tracing::warn!("instance list: invalid image layout");
             return;
         };
-        // SAFETY: the full hash names this entry and its entire range is in the mapped image.
-        let bytes = unsafe { std::slice::from_raw_parts(layout.add as *const u8, list.add.entry.len()) };
-        if bytes != list.add.entry || LAYOUT.set(layout).is_err() {
+        let as_expected = [(layout.add, list.add.entry), (layout.add_batch, list.add_batch.entry)]
+            .into_iter()
+            // SAFETY: the full hash names these entries and their entire range is in the mapped image.
+            .all(|(at, entry)| unsafe { std::slice::from_raw_parts(at as *const u8, entry.len()) } == entry);
+        if !as_expected || LAYOUT.set(layout).is_err() {
             tracing::warn!("instance list: unexpected entry or already installed");
             return;
         }
+        let placed = [
+            (layout.add, list.add, add as *const () as usize, &ADD),
+            (layout.add_batch, list.add_batch, add_batch as *const () as usize, &ADD_BATCH),
+        ]
+        .into_iter()
         // SAFETY: before title threads start, with the layout published before
-        // the loader's release store. The loader compares the bytes again.
-        match unsafe {
-            larp_loader::detour(layout.add, list.add.entry, list.add.rip_relative, add as *const () as usize, &ORIGINAL)
-        } {
-            Ok(()) => tracing::info!("instance list: enabled guard with {PERMITS} reserved records"),
-            Err(e) => tracing::warn!("instance list: guard unavailable ({e})"),
+        // the loader's release store. The loader compares the bytes again. Each
+        // hook works without the other.
+        .try_for_each(|(at, function, hook, original)| unsafe {
+            larp_loader::detour(at, function.entry, function.rip_relative, hook, original)
+        });
+        match placed {
+            Ok(()) => tracing::info!("instance list: enabled guard for {CAPACITY} records in {BATCHES} batches"),
+            Err(e) => tracing::warn!("instance list: guard incomplete ({e})"),
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::cell::{Cell, UnsafeCell};
 
         const HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
         const BASE: usize = 0x7ffd1ea40000;
@@ -2840,23 +2909,24 @@ mod instance_list {
             let l = list();
             let layout = Layout::checked(BASE, SIZE, l).unwrap();
             assert_eq!(layout.first, 0x7ffd27e4bff0);
-            assert_eq!(layout.last, 0x7ffd27fbd170);
             assert_eq!(layout.end_at, 0x7ffd27fbf170);
-            assert_eq!((layout.last - layout.first) / STRIDE, 47_244);
             for (base, size) in [(0, SIZE), (BASE + 1, SIZE), (BASE, SIZE - 1), (usize::MAX - 7, SIZE)] {
                 assert!(Layout::checked(base, size, l).is_none());
             }
             for first in [0, l.end_at + 32, l.end_at - 32, l.first + 8, l.first - 32, usize::MAX] {
                 assert!(Layout::checked(BASE, SIZE, InstanceList { first, ..l }).is_none());
             }
-            for rva in [SIZE - 7, usize::MAX] {
-                let mut bad = l;
-                bad.add.rva = rva;
-                assert!(Layout::checked(BASE, SIZE, bad).is_none());
+            for batches in [0, l.batches + 16, l.batches - 16, usize::MAX] {
+                assert!(Layout::checked(BASE, SIZE, InstanceList { batches, ..l }).is_none());
             }
-            let mut bad = l;
-            bad.end_at = usize::MAX;
-            assert!(Layout::checked(BASE, SIZE, bad).is_none());
+            for rva in [SIZE - 6, usize::MAX] {
+                let (mut one, mut batch) = (l, l);
+                one.add.rva = rva;
+                batch.add_batch.rva = rva;
+                assert!(Layout::checked(BASE, SIZE, one).is_none());
+                assert!(Layout::checked(BASE, SIZE, batch).is_none());
+            }
+            assert!(Layout::checked(BASE, SIZE, InstanceList { end_at: usize::MAX, ..l }).is_none());
         }
 
         #[test]
@@ -2864,58 +2934,119 @@ mod instance_list {
             let entry = [0_u64; 1];
             let base = entry.as_ptr() as usize - list().add.rva;
             install(HASH, base, SIZE);
-            assert!(LAYOUT.get().is_none());
-            assert_eq!(ORIGINAL.load(Ordering::Relaxed), 0);
+            assert_eq!(ADD.load(Ordering::Relaxed), 0);
             assert_eq!(entry, [0]);
         }
 
         #[test]
-        fn corrupt_or_full_cursor_does_not_touch_instance_or_list() {
+        fn the_end_pointer_counts_records_or_is_refused() {
             let layout = Layout::checked(BASE, SIZE, list()).unwrap();
-            let Layout { first, last, end_at, .. } = layout;
-            let active = AtomicUsize::new(0);
-            for end in [0, 0x2_6728_2200, first - 32, first - 1, first + 1, last - 1,
-                last + 1, end_at + 32, usize::MAX, last, last + 32, end_at] {
-                let cursor = AtomicUsize::new(end);
-                let mut instance = 42;
-                let mut record = 7;
-                let result = forward(layout, &active, || cursor.load(Ordering::Relaxed), |_| {
-                    cursor.store(0, Ordering::Relaxed);
-                    instance = 0;
-                    record = 0;
-                    1
-                }, 123);
-                let expected = if [last, last + 32, end_at].contains(&end) { Refusal::Capacity } else { Refusal::Cursor };
-                assert_eq!(result, Err(expected));
-                assert_eq!(result.unwrap_or_else(refused), 0);
-                assert_eq!((cursor.load(Ordering::Relaxed), instance, record), (end, 42, 7));
-                assert_eq!(active.load(Ordering::Relaxed), 0);
-            }
-            for end in [first, first + 32, last - 32, first] {
-                assert_eq!(forward(layout, &active, || end, |arg| arg + 1, 41), Ok(42));
+            let Layout { first, end_at, .. } = layout;
+            assert_eq!(layout.records(first), Ok(0));
+            assert_eq!(layout.records(first + 96), Ok(3));
+            assert_eq!(layout.records(end_at), Ok(CAPACITY));
+            // 0x267282200 is what a crash of #2700 left there.
+            for end in [0, 0x2_6728_2200, first - 32, first + 1, end_at - 1, end_at + 32, usize::MAX] {
+                assert_eq!(layout.records(end), Err(Refusal::Cursor), "{end:#x}");
             }
         }
 
         #[test]
-        fn permits_precede_cursor_load_and_span_recursive_calls() {
-            let layout = Layout::checked(BASE, SIZE, list()).unwrap();
-            let active = AtomicUsize::new(0);
-            let held: Vec<_> = (0..PERMITS).map(|_| Permit::take(&active).unwrap()).collect();
-            for _ in 0..2 {
-                assert_eq!(forward(layout, &active, || panic!(), |_| panic!(), 0), Err(Refusal::Permit));
+        fn a_claim_takes_what_is_left_and_gives_it_back() {
+            let under_way = AtomicUsize::new(0);
+            let take = |wanted, used: fn() -> Result<usize, Refusal>| Claim::take(&under_way, 100, wanted, used);
+            assert_eq!(take(20, || Ok(80)).unwrap().places, 20);
+            assert_eq!(take(20, || Ok(81)).unwrap().places, 19);
+            assert_eq!(take(20, || Ok(100)).err(), Some(Refusal::Capacity));
+            assert_eq!(take(1, || Err(Refusal::Cursor)).err(), Some(Refusal::Cursor));
+            assert_eq!(under_way.load(Ordering::Relaxed), 0);
+            // One under way counts, also while its records are not in the list yet.
+            let first = take(20, || Ok(70)).unwrap();
+            let second = take(20, || Ok(70)).unwrap();
+            assert_eq!((first.places, second.places), (20, 10));
+            assert_eq!(take(1, || Ok(70)).err(), Some(Refusal::Capacity));
+            drop((first, second));
+            assert_eq!(under_way.load(Ordering::Relaxed), 0);
+        }
+
+        #[test]
+        fn appends_from_many_threads_fill_the_list_and_never_pass_it() {
+            const MOST: usize = 5_000;
+            for _ in 0..20 {
+                let (under_way, end, kept) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+                std::thread::scope(|s| {
+                    for thread in 0..8 {
+                        let (under_way, end, kept) = (&under_way, &end, &kept);
+                        s.spawn(move || {
+                            for n in 0..100 {
+                                let used = || Ok(end.load(Ordering::SeqCst));
+                                let wanted = if thread == 0 { 1 } else { 1 + n % 37 };
+                                if let Ok(claim) = Claim::take(under_way, MOST, wanted, used) {
+                                    // the title's `lock xadd`
+                                    let at = end.fetch_add(claim.places, Ordering::SeqCst);
+                                    assert!(at + claim.places <= MOST);
+                                    kept.fetch_add(claim.places, Ordering::Relaxed);
+                                }
+                            }
+                        });
+                    }
+                });
+                let filled = end.load(Ordering::Relaxed);
+                assert_eq!(filled, kept.load(Ordering::Relaxed));
+                assert!(filled <= MOST);
+                // Whatever the threads refused each other, the rest still goes in.
+                let rest = Claim::take(&under_way, MOST, MOST, || Ok(filled)).map_or(0, |c| c.places);
+                assert_eq!(filled + rest, MOST);
             }
-            drop(held);
-            let result = forward(layout, &active, || layout.first, |arg| {
-                assert_eq!(active.load(Ordering::Relaxed), 1);
-                forward(layout, &active, || layout.first, |inner| {
-                    assert_eq!(active.load(Ordering::Relaxed), 2);
-                    inner
-                }, arg).unwrap()
-            }, usize::MAX);
-            assert_eq!(result, Ok(usize::MAX));
-            assert_eq!(active.load(Ordering::Relaxed), 0);
-            active.store(usize::MAX, Ordering::Relaxed);
-            assert!(Permit::take(&active).is_err());
+        }
+
+        /// The title's list in small: what the hooks read and what its batch append does.
+        #[repr(align(8))]
+        struct Title(UnsafeCell<[u8; 64]>);
+
+        thread_local! {
+            static APPENDED: Cell<Option<u32>> = const { Cell::new(None) };
+        }
+
+        extern "system" fn title_batch(_job: *const usize, batch: *mut u32) -> usize {
+            // SAFETY: the test's batch.
+            APPENDED.set(Some(unsafe { *batch.add(1) }));
+            0
+        }
+
+        /// The only test that sets the statics the hooks read.
+        #[test]
+        fn a_batch_is_cut_to_the_room_and_another_list_is_left_alone() {
+            let memory = Title(UnsafeCell::new([0; 64]));
+            let at = memory.0.get() as usize;
+            let (end_at, batches_used, other) = (at, at + 8, at + 16);
+            let first = end_at - CAPACITY * STRIDE;
+            let layout = Layout { add: 0, add_batch: 0, first, end_at, scan_end_at: 0x18, batches_used };
+            assert!(LAYOUT.set(layout).is_ok());
+            ADD_BATCH.store(title_batch as *const () as usize, Ordering::Release);
+            let append = |list: usize, records: usize, batches: u32, found: u32| {
+                // SAFETY: the memory above, on this thread.
+                unsafe {
+                    (end_at as *mut usize).write(first + records * STRIDE);
+                    (batches_used as *mut u32).write(batches);
+                }
+                let scan = [0usize, 0, 0, list];
+                let job = scan.as_ptr() as usize;
+                let mut batch = [320, found];
+                APPENDED.set(None);
+                add_batch(&job, batch.as_mut_ptr());
+                APPENDED.get().unwrap()
+            };
+            assert_eq!(append(end_at, 0, 0, 320), 320);
+            assert_eq!(append(end_at, CAPACITY - 320, BATCHES as u32 - 1, 320), 320);
+            assert_eq!(append(end_at, CAPACITY - 319, 0, 320), 319);
+            assert_eq!(append(end_at, CAPACITY, 0, 320), 0);
+            assert_eq!(append(end_at, 0, BATCHES as u32, 320), 0);
+            assert_eq!(append(end_at, CAPACITY + 1, 0, 1), 0); // an end that is not the list's
+            assert_eq!(append(end_at, CAPACITY, 0, 0), 0);
+            assert_eq!(append(other, CAPACITY, BATCHES as u32, 320), 320);
+            assert_eq!(RECORDS_UNDER_WAY.load(Ordering::Relaxed), 0);
+            assert_eq!(BATCHES_UNDER_WAY.load(Ordering::Relaxed), 0);
         }
 
         #[test]

@@ -493,10 +493,22 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
-/// Fixed instance array and its sole append routine (#2700, @sanleesam #3217).
+/// Fixed instance array and its two append routines (#2700, @sanleesam #3217).
+/// Neither compares the array's end with its capacity.
 #[derive(Debug, Clone, Copy)]
 pub struct InstanceList {
+    /// `(instance)`: one record.
     pub add: Function,
+    /// `(job, batch)`: what one visibility job found, up to 320 records from
+    /// `batch + 0x10` on, their count at `batch + 4`. The job's first word is
+    /// the scan's settings, which name the list the batch goes to.
+    pub add_batch: Function,
+    /// In the scan's settings: the address of the next-record pointer.
+    pub scan_end_at: usize,
+    /// Start of the list of batches (16 bytes each: address, count), relative
+    /// to the image, and its u32 count, which follows the last one.
+    pub batches: usize,
+    pub batches_used: usize,
     /// Start of the 32-byte records, relative to the image.
     pub first: usize,
     /// RVA of the next-record pointer immediately after the array.
@@ -2055,6 +2067,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
             rip_relative: &[],
         },
+        add_batch: Function {
+            rva: 0x4F2_AAD0,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
+        scan_end_at: 0x2_8578,
+        batches: 0x93F_6820,
+        batches_used: 0x940_BFE0,
         first: 0x940_BFF0,
         end_at: 0x957_F170,
     }),
@@ -2453,6 +2473,9 @@ mod tests {
         assert_eq!(list.add.entry, [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0]);
         assert!(list.add.rip_relative.is_empty());
         assert_eq!(list.end_at - list.first, 47_500 * 32);
+        assert_eq!(list.add_batch.rva, 0x4F2_AAD0);
+        assert!(list.add_batch.rip_relative.is_empty());
+        assert_eq!(list.batches_used - list.batches, 5_500 * 16);
     }
 
     #[test]
