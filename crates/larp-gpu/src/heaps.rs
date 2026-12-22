@@ -242,7 +242,8 @@ impl<H> Heap<H> {
         self.empty_since = None;
     }
 
-    fn give_back(&mut self, at: u64, mut len: u64) {
+    /// Return the entire contiguous span, including either neighbour.
+    fn give_back(&mut self, at: u64, mut len: u64) -> u64 {
         self.free_bytes += len;
         // Remove the right neighbour once, then extend the left one in place.
         if let Some(right) = self.free.remove(&(at + len)) {
@@ -252,8 +253,10 @@ impl<H> Heap<H> {
             && left + *width == at
         {
             *width += len;
+            *width
         } else {
             self.free.insert(at, len);
+            len
         }
     }
 
@@ -599,7 +602,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         let ahead = one && kind == Kind::Upload && heap_size_of(kind) - len < 2 * MOST;
         Some((made, ahead))
     };
-    let (piece, ahead) = take_or_grow(kind, one, available, make)?;
+    let (piece, ahead) = take_or_grow(kind, one, len, available, make)?;
     if ahead && upload_growth_allowed() {
         request_growth(device);
     }
@@ -609,13 +612,14 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 fn take_or_grow<T>(
     kind: Kind,
     one: bool,
+    len: u64,
     available: impl Fn() -> Option<Option<T>>,
     make: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     if !one {
         available().unwrap_or_else(make)
     } else if kind == Kind::Upload {
-        UPLOAD_GROWTH.get_or_grow(UPLOAD_WAIT, available, make)
+        UPLOAD_GROWTH.get_or_grow(UPLOAD_WAIT, len, available, make)
     } else {
         available().unwrap_or_else(|| {
             let _growth = GROWTH[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
@@ -725,12 +729,12 @@ fn retire_on_return(limit: usize, returned: usize, mut others: impl Iterator<Ite
 /// "Heaps go back").
 fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
     let retain = kind == Kind::Upload && crate::perf_flags::upload_heap_retain();
-    let released = {
+    let (released, span) = 'release: {
         let mut pool = pool(kind);
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
-        h.give_back(at, len);
+        let span = h.give_back(at, len);
         if !h.empty() {
-            return;
+            break 'release (None, span);
         }
         if kind.on_card() || kind == Kind::Upload {
             h.empty_since = Some(crate::host::now_ms());
@@ -744,8 +748,12 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         } else {
             others.next().map(|_| heap)
         };
-        retire.and_then(|i| pool.heaps[i].take())
+        let reusable = if retire == Some(heap) { 0 } else { span };
+        (retire.and_then(|i| pool.heaps[i].take()), reusable)
     };
+    if kind == Kind::Upload && span != 0 {
+        UPLOAD_GROWTH.returned(span);
+    }
     // The pool lock is gone before either deferred or immediate destruction.
     if let Some(heap) = released {
         retire_heaps(vec![(kind, heap)]);
@@ -871,10 +879,10 @@ mod tests {
             }
             assert_eq!(heap.first_fit(17), None);
             assert_eq!(heap.empty_since, None);
-            heap.give_back(0, 16);
+            assert_eq!(heap.give_back(0, 16), 16);
             assert_eq!(heap.free_bytes, 32);
             assert_eq!(heap.first_fit(32), None); // Two separate pieces.
-            heap.give_back(16, 32);
+            assert_eq!(heap.give_back(16, 32), 64);
             assert!(heap.empty());
             assert_eq!(heap.first_fit(64), Some((0, 64)));
         }
@@ -935,12 +943,12 @@ mod tests {
 
     #[test]
     fn upload_growth_does_not_gate_other_heap_kinds_or_uncoordinated_requests() {
-        let result = take_or_grow(Kind::Upload, true, || None, || {
+        let result = take_or_grow(Kind::Upload, true, STEP, || None, || {
             // Simulate a driver callback while the upload heap is being created.
-            assert_eq!(take_or_grow(Kind::Upload, true, || None, || Some(0)), None);
-            assert_eq!(take_or_grow(Kind::Upload, false, || None, || Some(1)), Some(1));
+            assert_eq!(take_or_grow(Kind::Upload, true, STEP, || None, || Some(0)), None);
+            assert_eq!(take_or_grow(Kind::Upload, false, STEP, || None, || Some(1)), Some(1));
             for kind in ALL_KINDS.into_iter().filter(|&kind| kind != Kind::Upload) {
-                assert_eq!(take_or_grow(kind, true, || None, || Some(2)), Some(2));
+                assert_eq!(take_or_grow(kind, true, STEP, || None, || Some(2)), Some(2));
             }
             Some(3)
         });
@@ -982,7 +990,7 @@ mod tests {
             let mut spare = None;
             for burst in 0..20 {
                 let now = burst * 1000;
-                let heap = take_or_grow(Kind::Upload, false, || spare.map(Some), || {
+                let heap = take_or_grow(Kind::Upload, false, STEP, || spare.map(Some), || {
                     made += 1;
                     Some(made)
                 }).unwrap();
