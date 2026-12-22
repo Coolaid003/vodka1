@@ -12,7 +12,6 @@
 mod options;
 mod patches;
 mod sys;
-mod tiles;
 mod window;
 
 use std::path::PathBuf;
