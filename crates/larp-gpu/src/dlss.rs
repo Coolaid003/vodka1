@@ -1602,6 +1602,17 @@ impl<T> Default for FeatureSlot<T> {
     }
 }
 
+// Skip guide preparation only for a known refusal. Leave busy slots and
+// any resident feature to ensure_feature, which checks reuse first.
+fn rr_refused<T>(slot: &Mutex<FeatureSlot<T>>, request: FeatureRequest, packed: bool) -> bool {
+    let rr = FeatureRequest {
+        packed: Some(packed),
+        ..request
+    };
+    slot.try_lock()
+        .is_ok_and(|slot| slot.feature.is_none() && slot.refused == Some(rr))
+}
+
 fn ensure_feature(
     ngx: &Ngx,
     ctx: &Context,
@@ -2333,7 +2344,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         });
         let combining = masks.is_some();
         let guides = with_rr_masks(masks.unwrap_or_default(), || {
-            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref())
+            crate::rr::gather(list, render, ctx.flags, color_res.as_ref(), depth_res.as_ref(), |packed| {
+                rr_refused(&ctx.rr_feature, request, packed)
+            })
         });
         // Only the conversion reads the transparency texture. SR retains
         // the original reactive input even if RR creation or evaluation fails.
@@ -2964,6 +2977,58 @@ mod tests {
             assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
             assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
         }
+    }
+
+    #[test]
+    fn rr_refused_requires_the_exact_request_and_an_empty_slot() {
+        use super::{FeatureRequest, FeatureSlot, rr_refused};
+        use std::sync::{Arc, Mutex};
+
+        let slot = Mutex::new(FeatureSlot::<()>::default());
+        let request = FeatureRequest {
+            render: [1280, 720],
+            output: [1920, 1080],
+            quality: 2,
+            auto_exposure: false,
+            packed: None,
+        };
+        assert!(!rr_refused(&slot, request, true));
+        slot.lock().unwrap().refused = Some(request);
+        assert!(!rr_refused(&slot, request, false));
+        for packed in [true, false] {
+            slot.lock().unwrap().refused = Some(FeatureRequest {
+                packed: Some(packed),
+                ..request
+            });
+            assert!(rr_refused(&slot, request, packed));
+            assert!(!rr_refused(&slot, request, !packed));
+            for changed in [
+                FeatureRequest {
+                    render: [1600, 900],
+                    ..request
+                },
+                FeatureRequest {
+                    output: [2560, 1440],
+                    ..request
+                },
+                FeatureRequest {
+                    quality: 1,
+                    ..request
+                },
+                FeatureRequest {
+                    auto_exposure: true,
+                    ..request
+                },
+            ] {
+                assert!(!rr_refused(&slot, changed, packed));
+            }
+            let busy = slot.lock().unwrap();
+            assert!(!rr_refused(&slot, request, packed));
+            drop(busy);
+            assert!(rr_refused(&slot, request, packed));
+        }
+        slot.lock().unwrap().feature = Some(Arc::new(()));
+        assert!(!rr_refused(&slot, request, false));
     }
 
     #[test]
