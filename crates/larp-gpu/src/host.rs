@@ -24495,6 +24495,24 @@ pub fn display_mode_status() -> String {
     }
 }
 
+/// Detaches the input method editor (Chinese, Japanese, Korean) from
+/// `hwnd`. A window starts with its thread's default input context, so game
+/// keys opened the composition window. Nothing here takes text. A child gets
+/// a context of its own: call this for each window that can have the focus,
+/// on the thread that made it.
+pub fn disable_ime(hwnd: *mut std::ffi::c_void) {
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContext(hwnd: *mut std::ffi::c_void, context: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    if hwnd.is_null() {
+        return;
+    }
+    // SAFETY: a window of the calling thread. The thread keeps and frees its
+    // default context, which is all this takes off the window.
+    unsafe { ImmAssociateContext(hwnd, std::ptr::null_mut()) };
+}
+
 /// For the procedure of a window (the title's, through `larp-hle`, or
 /// ours), before anything else sees `message`: handles our display-mode
 /// message, topmost Z-order maintenance on `WM_ACTIVATE`, and Alt+Enter in
@@ -25057,7 +25075,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
-        CreateWindowExW(
+        let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
             w!("VODKA"),
@@ -25070,7 +25088,9 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             None,
             Some(instance.into()),
             None,
-        )
+        )?;
+        disable_ime(hwnd.0);
+        Ok(hwnd)
     }
 }
 
