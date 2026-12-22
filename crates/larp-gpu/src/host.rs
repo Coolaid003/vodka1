@@ -598,6 +598,8 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
                     break;
                 }
                 active.push((index, end));
+                #[cfg(test)]
+                copy_span_tests::HEAP_PUSHES.with(|n| n.set(n.get() + 1));
                 next.next();
             }
             while active.peek().is_some_and(|&(_, end)| end <= at) {
@@ -758,6 +760,29 @@ mod copy_span_tests {
         let spans = copy_spans([(0, end, 1), (0, end - 4, 8), (1, end, 1)].into_iter());
         let ranges: Vec<_> = spans.iter().map(|s| (s.copy, s.from, s.to)).collect();
         assert_eq!(ranges, [(1, end - 4, end)]);
+    }
+
+    thread_local! {
+        pub(super) static HEAP_PUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn reversed_uploads_only_push_the_overlapping_tail() {
+        // Reverse one destination so neither ordered path can take the batch.
+        // Move the last range in sorted order back one byte to force a conflict.
+        for (shift, expected) in [(0, 0), (1, 2)] {
+            HEAP_PUSHES.set(0);
+            let plan = copy_stream::prepare(16, |i| copy_stream::Upload {
+                to: 0,
+                from: 1,
+                at: if i == 0 { 60 - shift } else { (15 - i) as u64 * 4 },
+                offset: i as u64 * 4,
+                len: 4,
+                class: 0,
+            });
+            assert!(matches!(plan, copy_stream::Plan::Spans(_)));
+            assert_eq!(HEAP_PUSHES.get(), expected, "shift={shift}");
+        }
     }
 
     #[test]
