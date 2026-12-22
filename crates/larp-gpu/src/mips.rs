@@ -731,6 +731,13 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// What waits for the submission about to start, in order.
+/// An upload into `into` from outside the handles (`crate::texswap`: a
+/// known texture's new bytes), queued behind the ops waiting: the drain
+/// moves the texture to the copy state and back to its resting state.
+pub(crate) fn queue_upload(into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>) {
+    queue([Op::Upload { into, buffer, copies }]);
+}
+
 pub(crate) fn take() -> Vec<Op> {
     let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
     TAKEN.store(q.queued, Relaxed);
@@ -2215,7 +2222,8 @@ fn detile(
     let mut cpu_parts = Vec::new();
     for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
-            if !gpu || cpu || hashes { return None; }
+            // (The keyboard picture's texture on the CPU: `crate::texswap`.)
+            if !gpu || cpu || hashes || crate::texswap::wants(layout) { return None; }
             let m = &layout.mips[(level - shift) as usize];
             if rows != m.height || row_bytes != u64::from(m.width) * u64::from(layout.desc.element_bytes)
                 || f.Footprint.Depth != 1
@@ -2258,6 +2266,7 @@ fn detile(
         let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
             cpu_parts.iter().filter(|p| p.1 == slice).collect();
         let mut cpu_image = None;
+        let mut cpu_part = None;
         let mut detile_parts = Vec::with_capacity(these.len());
         for &&(level, _, _, footprint, rows, row_bytes, n) in &these {
             let part = crate::texture::Part { mip: level - shift, slice: in_layout, footprint, rows };
@@ -2269,6 +2278,7 @@ fn detile(
                 };
                 cpu_image = cpu_mip0(&r, bytes, &part, row_bytes, upload);
                 if cpu_image.is_some() {
+                    cpu_part = Some(part);
                     continue;
                 }
             }
@@ -2289,6 +2299,13 @@ fn detile(
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
+        }
+        // (After the check's hashes, which are of the title's bytes.) Native
+        // K&M fork: the keyboard picture's swap sees level 0 wherever it was
+        // written, by the detile or by the CPU's plain image.
+        crate::texswap::detiled(&r, data, &detile_parts, "mip handle", || Some(crate::texswap::Target::Hosted(hosted.clone())));
+        if let Some(part) = &cpu_part {
+            crate::texswap::detiled(&r, data, std::slice::from_ref(part), "mip handle", || Some(crate::texswap::Target::Hosted(hosted.clone())));
         }
         // Publish only after all the other levels in this slice succeeded.
         if let Some(image) = cpu_image {

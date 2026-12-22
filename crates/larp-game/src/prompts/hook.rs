@@ -125,6 +125,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Stock) => 3,
     }
 }
 
@@ -139,6 +140,7 @@ fn log_choice(style: Option<Style>) {
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
+        Some(Style::Stock) => tracing::info!("prompts: the title loads the icon movie with its pad pictures"),
     }
 }
 
@@ -428,6 +430,26 @@ fn redrawn(
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let warning = match style.redraw(original, &glyph) {
         Ok(drawn) => {
+            let drawn = if super::native_icons_wanted() {
+                match super::add_native_icons(&drawn, &glyph) {
+                    Ok((with_keys, added)) => {
+                        tracing::info!(
+                            icons = added,
+                            bytes = with_keys.len(),
+                            mouse_icons = super::mouse_icons(),
+                            "prompts: key and mouse icons of their own added to the icon movie \
+                             (Main_Button_<0x100+VK>, Main_Button_<0x200+mouse>, combined Main_Button_<0x300+n>)"
+                        );
+                        with_keys
+                    }
+                    Err(why) => {
+                        tracing::warn!(why, "prompts: key icons not added: the icon movie keeps the pad's only");
+                        drawn
+                    }
+                }
+            } else {
+                drawn
+            };
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
@@ -448,6 +470,10 @@ fn redrawn(
                 Style::PlayStation => tracing::info!(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
+                ),
+                Style::Stock => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: the icon movie keeps the title's pad pictures"
                 ),
             }
             return Ok(Some(redrawn));
@@ -501,7 +527,7 @@ fn combined(
         }
         let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
         super::draw_key_caps(original, &glyph, &|controls| {
-            super::labels_for(Some(bound), controls)
+            super::labels_for(Some(bound), controls, super::mouse_icons(), super::PREFERRED.get().is_some())
         }).ok()
     });
     let (movie, exported) = match with_alternates(base_movie, looks, driving.as_deref()) {
@@ -552,7 +578,13 @@ unsafe fn keep(memory: &InMemory) {
                 Err(NotIconMovie) => break,
             }
         }
-        if !redrawn.is_empty() {
+        if super::native_icons_wanted() {
+            // The native key icons: the one look picked at start, with the
+            // key and mouse icons of its own added, served as it is. The
+            // title picks the key icon itself (`prompticons`), so the movie
+            // carries no other look's alternate classes.
+            served.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+        } else if !redrawn.is_empty() {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
@@ -674,7 +706,8 @@ static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
-        None => 0,
+        // The title's own pictures, as the native key icons keep them.
+        None | Some(Style::Stock) => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
     }
@@ -947,6 +980,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Stock) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }

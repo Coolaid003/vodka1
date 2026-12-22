@@ -247,8 +247,32 @@ pub fn run(
             PromptMode::PlayStation => SelectedPrompts::Fixed(Style::PlayStation),
             PromptMode::Xbox => SelectedPrompts::Off,
         };
+        // The native key icons (`LARP_PROMPT_ICONS`, on by default with
+        // Vodka's keyboard and mouse; the Native K&M fork's): the title's own
+        // pad pictures, or PlayStation symbols, picked once at start, with an
+        // icon of its own for every key and mouse source; the title picks
+        // the action's key icon itself while the keyboard is in use
+        // (`larp_hle::prompticons`), so the prompts do not follow the last
+        // device by swapping the movie's looks. Keys forced (`Keys`) stays.
+        let native_icons = mnk::enabled() && larp_game::prompts::native_requested();
+        let selected = if native_icons {
+            larp_game::prompts::use_native_icons();
+            match selected {
+                SelectedPrompts::Fixed(style) => SelectedPrompts::Fixed(style),
+                SelectedPrompts::Auto if larp_hle::modules::gameinput::playstation::connected() => {
+                    SelectedPrompts::Fixed(Style::PlayStation)
+                }
+                SelectedPrompts::Auto | SelectedPrompts::Off => SelectedPrompts::Fixed(Style::Stock),
+            }
+        } else {
+            selected
+        };
         if mnk::enabled() {
             larp_game::prompts::use_bound_keys(mnk::bound_keys());
+            // A names Enter (its preferred key) with the keys by action.
+            if larp_hle::input_gates::gates().kbm {
+                larp_game::prompts::use_preferred_keys();
+            }
         }
         if let Some(b) = larp_game::identify(&hash) {
             match selected {
@@ -288,6 +312,7 @@ pub fn run(
                     let label = match style {
                         Style::PlayStation => "PlayStation symbols",
                         Style::KeyCaps => "Keyboard key caps",
+                        Style::Stock => "pad pictures + native key icons",
                     };
                     let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
                     // SAFETY: image is mapped and no title threads run yet.
@@ -388,6 +413,56 @@ pub fn run(
     crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
+    // The Native K&M fork's input (keys and, in the world, the mouse's
+    // buttons and wheel by action through the title's own keyboard+mouse
+    // device; Vodka keeps the look, the menus and the map:
+    // `larp_hle::kbm_bridge`), build 1.0.2.1 only, before the title runs.
+    // SAFETY (each): the mapped title image; no title thread runs yet.
+    // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only), and the
+    // stick minigames' and the contexts' reads the others use.
+    unsafe { larp_hle::contextprobe::install(image.base()) };
+    // The key table's mappings in the title's compiled sources.
+    unsafe { larp_hle::menumappings::install(image.base()) };
+    // The engine's keyboard+mouse device attached to the input mapper.
+    unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The prompts on screen for the key table's routes by prompt.
+    unsafe { larp_hle::promptroute::install(image.base()) };
+    // The prompts show the key of their action with the keyboard in use.
+    unsafe { larp_hle::prompticons::install(image.base()) };
+    // The title's device in use follows the last device with real input.
+    unsafe { larp_hle::lastinput::install(image.base()) };
+    // The keyboard picture of the Controls screen: drawn in place of the
+    // pad's texture `CONTROLLER` while the title's device in use is the
+    // keyboard+mouse, with the keys (`larp_hle::keymap`'s bindings) of the
+    // preview selected on the tab. `LARP_KEYBOARD_ART`; unset, on with the
+    // keys by action.
+    if larp_core::switch::tri("LARP_KEYBOARD_ART").unwrap_or_else(larp_hle::keymap::requested) {
+        larp_gpu::texswap::arm();
+        // SAFETY: the mapped title image, mapped for the process's life; no
+        // title thread runs yet.
+        unsafe {
+            larp_game::keyboard_art::watch(
+                image.base(),
+                || {
+                    larp_hle::keymap::bindings()
+                        .into_iter()
+                        .map(|b| (b.id, b.keys.map(|k| k.map(larp_hle::keymap::key_name))))
+                        .collect()
+                },
+                larp_gpu::texswap::set_controller_art,
+            )
+        };
+    }
+    // The keyboard in the title's settings: the Controls tab's cells with
+    // the keys and a key-mapping page.
+    unsafe { larp_hle::keymapscreen::install(image.base()) };
+    // The player's state for the key table's routes by state.
+    unsafe { larp_hle::playerstate::install(&hash, image.base()) };
+    // The carry split (hold R carries, tap E loots; `LARP_CARRY_ON_R`, unset:
+    // on with the keys by action). After `mouselook::install_for`: its
+    // `nativelook` checks the bytes of `0x4db8640`, which this detours.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::carryprobe::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

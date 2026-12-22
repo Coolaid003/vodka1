@@ -1866,7 +1866,13 @@ fn read_bytes(late: &Late, by_drain: bool, charge: &mut Option<UploadCharge>) ->
         if check_on() {
             hash = Some(hash_runs(tiled, &late.shape.runs));
         }
-        crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
+        let detiled = crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts);
+        if detiled {
+            crate::texswap::detiled(&late.shape.layout, at, &f.parts, "placed view (texture events)", || {
+                Some(crate::texswap::Target::Hosted(late.hosted.clone()))
+            });
+        }
+        detiled
     });
     if !matches!(*late.state(), Bytes::Reading) {
         // Released while it was read: the bytes may be anything.
@@ -5039,6 +5045,9 @@ fn feed_made(
                 }
                 continue;
             }
+            crate::texswap::detiled(&layout, data, &f.parts, "texture object (texture events)", || {
+                Some(crate::texswap::Target::Object(host.clone()))
+            });
             let copies = f
                 .parts
                 .iter()
@@ -5292,6 +5301,13 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// object_send`, ahead of the submission's lists: their copy takes each
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
+/// An upload into a title texture object's host copy from outside the
+/// title's events (`crate::texswap`: a known texture's new bytes), queued
+/// behind those waiting.
+pub(crate) fn queue_object_upload(upload: ObjectUpload) {
+    lock(&OBJECT_UPLOADS).push(upload);
+}
+
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
     std::mem::take(&mut *lock(&OBJECT_UPLOADS))
 }

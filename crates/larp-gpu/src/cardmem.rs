@@ -745,10 +745,50 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
+    copies_summary(&a);
     // LARP_LOG_STREAM_PRESSURE=1 adds placement counters to the regular
     // pressure diagnostics without changing the pressure policy.
     #[cfg(feature = "diagnostics")]
     placeline::pressure_log::summary();
+}
+
+/// The copies' pool (`Pool::Copies`, `crate::shadow`) taken apart, beside
+/// the summary: which kind of copy its card bytes are, so a session shows
+/// whether its growth is copies alive (more of the title's memory copied)
+/// or heaps kept for few copies (`crate::ownedslab`). Native K&M fork,
+/// diagnostics for the 8 GB card that fills in 13 minutes.
+fn copies_summary(a: &crate::hostmem::Account) {
+    let mb = |b: u64| b >> 20;
+    let card = crate::hostmem::Place::Card as usize;
+    let pc = crate::hostmem::Place::Pc as usize;
+    let copies = a.pools[Pool::Copies as usize];
+    let live = &crate::shadow::LIVE;
+    let [owned, owned_bytes, owned_windows] = crate::shadow::owned_copies();
+    let [taken, taken_bytes] = crate::shadow::taken_copies();
+    let [objects, object_bytes] = crate::shadow::uploaded_copies();
+    let [sides, befores] = crate::shadow::card_bytes();
+    let [slab_live, slab_kept, shared_live, shared_kept] = crate::ownedslab::counts();
+    tracing::info!(
+        card_mb = mb(copies[card]),
+        pc_mb = mb(copies[pc]),
+        alive = live[0].load(Relaxed),
+        title_mb = mb(live[1].load(Relaxed)),
+        owned,
+        owned_mb = mb(owned_bytes),
+        owned_windows,
+        taken,
+        taken_mb = mb(taken_bytes),
+        buffer_objects = objects,
+        buffer_objects_mb = mb(object_bytes),
+        card_sides_mb = mb(sides),
+        before_twins_mb = mb(befores),
+        mapped_windows_mb = mb(crate::shadow::MAPPED[0].load(Relaxed)),
+        slabs_live_mb = mb(slab_live),
+        slabs_kept_mb = mb(slab_kept),
+        shared_slabs_live_mb = mb(shared_live),
+        shared_slabs_kept_mb = mb(shared_kept),
+        "card memory: copies by kind"
+    );
 }
 
 /// The streaming pressure's level now, for the menu and the panel.

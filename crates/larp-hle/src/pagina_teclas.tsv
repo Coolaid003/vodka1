@@ -1,0 +1,489 @@
+# The key-mapping page's table (`keymapscreen.rs`), tab-separated:
+#  1 binding id  2 section  3 the title's SETTINGS_CONTROLS_* text key (its name, read in the game's language)
+#  4 the title's text key (hash) naming the action  5 the title's help phrase (hash): read at run time,
+#    in the game's language, for the languages other than English and pt-BR (empty: none, English then)
+#  6 origin of the name (title: the title's, columns 3 or 4; ours: written for this table;
+#    ours+title: ours in one of English and pt-BR, the title's (column 4) in the other)
+#  7 name (English)  8 what it does (English)  9 name (pt-BR)  10 what it does (pt-BR): ours
+#    (an empty name: the title's own, columns 3 or 4).
+INPUT_ACCURATE_AIM	combate	SETTINGS_CONTROLS_ACCURATE_AIM			title		While aiming a firearm, zooms in for more accuracy; with a throwable, turns the throw arc on or off.		Ao mirar uma arma de fogo, aumenta o zoom e a precisão; com item de arremesso, liga ou desliga o arco da trajetória.
+INPUT_AIM	combate	SETTINGS_CONTROLS_AIM		f359266b	title		Aims your weapon; unarmed, focuses on a person or item to interact.		Mira a arma; sem arma, foca uma pessoa ou um item para interagir.
+INPUT_AMBIENT_INFO_INSPECT	a_pe				ours	Inspect surroundings detail	Takes a close look at a detail of the surroundings when the game offers it.	Examinar detalhe do lugar	Examina de perto um detalhe do cenário quando o jogo oferecer.
+INPUT_AMBIENT_INFO_INSPECT_ZOOM	a_pe				ours	Inspect detail: zoom	Zooms in while inspecting a detail of the surroundings.	Examinar detalhe: aproximar	Aproxima a visão enquanto examina um detalhe do cenário.
+INPUT_AMBIENT_INSPECT	a_pe				ours	Inspect surroundings	With someone or something in focus, inspects the surroundings more closely.	Examinar o ambiente	Com alguém ou algo em foco, inspeciona melhor o ambiente ao redor.
+INPUT_ATTACK	combate	SETTINGS_CONTROLS_ATTACK			title		Fires your weapon; with a grenade or throwable, throws it (hold to prime it first).		Atira com a arma; com granada ou item de arremesso, lança (segure para armar antes).
+INPUT_CINEMATIC_CAM	camera		893dd0b1	33790a31	title		Switches to the cinematic camera, which shows the scene from film-like angles.		Entra na câmera cinematográfica, que mostra a cena de ângulos de cinema.
+INPUT_CINEMATIC_CAM_CHANGE_SHOT	camera				ours	Next cinematic angle	In the cinematic camera, changes the shot angle.	Trocar o enquadramento cinematográfico	Na câmera cinematográfica, troca o ângulo da filmagem.
+INPUT_CINEMATIC_CAM_DOWN_ONLY	camera				ours	Cinematic camera: move down (variant)	In the cinematic camera, moves the framing down. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Câmera cinematográfica: mover para baixo (variante)	Na câmera cinematográfica, move o enquadramento para baixo. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_CINEMATIC_CAM_EXIT	camera				ours	Exit cinematic camera	Hold to leave the cinematic camera.	Sair da câmera cinematográfica	Segure para sair da câmera cinematográfica.
+INPUT_CINEMATIC_CAM_HOLD	camera				ours	Cinematic camera (hold)	Shows the cinematic camera while the key is held.	Câmera cinematográfica (segurar)	Mostra a câmera cinematográfica enquanto a tecla estiver segura.
+INPUT_CINEMATIC_CAM_LR:LEFT	camera				ours	Cinematic camera: move left	In the cinematic camera, moves the framing left.	Câmera cinematográfica: mover para a esquerda	Na câmera cinematográfica, move o enquadramento para a esquerda.
+INPUT_CINEMATIC_CAM_LR:RIGHT	camera				ours	Cinematic camera: move right	In the cinematic camera, moves the framing right.	Câmera cinematográfica: mover para a direita	Na câmera cinematográfica, move o enquadramento para a direita.
+INPUT_CINEMATIC_CAM_UD:DOWN	camera				ours	Cinematic camera: move down	In the cinematic camera, moves the framing down.	Câmera cinematográfica: mover para baixo	Na câmera cinematográfica, move o enquadramento para baixo.
+INPUT_CINEMATIC_CAM_UD:UP	camera				ours	Cinematic camera: move up	In the cinematic camera, moves the framing up.	Câmera cinematográfica: mover para cima	Na câmera cinematográfica, move o enquadramento para cima.
+INPUT_CINEMATIC_CAM_UP_ONLY	camera				ours	Cinematic camera: move up (variant)	In the cinematic camera, moves the framing up. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Câmera cinematográfica: mover para cima (variante)	Na câmera cinematográfica, move o enquadramento para cima. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_CINEMATIC_SLOWMO:DOWN	camera				ours	Cinematic camera: speed (down)	In the cinematic camera, changes the camera speed (slow motion).	Câmera cinematográfica: velocidade (baixo)	Na câmera cinematográfica, muda a velocidade da câmera (câmera lenta).
+INPUT_CINEMATIC_SLOWMO:UP	camera				ours	Cinematic camera: speed (up)	In the cinematic camera, changes the camera speed (slow motion).	Câmera cinematográfica: velocidade (cima)	Na câmera cinematográfica, muda a velocidade da câmera (câmera lenta).
+INPUT_CONTEXT	a_pe				ours	Context action	Performs the action the on-screen prompt shows at that moment (open, use, take...).	Ação de contexto	Faz a ação que o aviso na tela mostrar naquele momento (abrir, usar, pegar...).
+INPUT_CONTEXT_A	a_pe			785c97a5	ours	Interact / Select	Confirms the prompt's action: interact, select or inspect (e.g. lock a safety device).	Interagir/Selecionar	Confirma a ação do aviso: interagir, selecionar ou inspecionar (ex.: travar um dispositivo de segurança).
+INPUT_CONTEXT_ACTION	a_pe				ours	Context action (2)	Second context action used by some prompts.	Ação de contexto (2)	Segunda ação de contexto que alguns avisos usam.
+INPUT_CONTEXT_ACTION_ALT	a_pe				ours	Context action (2, alternate)	Another key for the second context action.	Ação de contexto (2, alternativa)	Outra tecla para a segunda ação de contexto.
+INPUT_CONTEXT_B	a_pe			0d0eeb12	ours	Cancel interaction	Cancels the current interaction or leaves when inspecting an object.	Cancelar interação	Cancela a interação em andamento ou sai ao inspecionar um objeto.
+INPUT_CONTEXT_LT	a_pe				ours	Context action (aim button)	Action a prompt binds to the aim button (e.g. reload in a minigame; with the fire button's action, pull a mattress).	Ação de contexto (botão de mirar)	Ação que o aviso liga ao botão de mirar (ex.: recarregar num minijogo; junto com a do botão de atirar, puxar um colchão).
+INPUT_CONTEXT_RT	a_pe				ours	Context action (fire button)	Action a prompt binds to the fire button (e.g. shoot in a minigame, match the rhythm when picking a lock).	Ação de contexto (botão de atirar)	Ação que o aviso liga ao botão de atirar (ex.: atirar num minijogo, acertar o ritmo ao abrir uma fechadura).
+INPUT_CONTEXT_SECONDARY	a_pe				ours	Secondary context action	The prompt's secondary action, when there are two options.	Ação de contexto secundária	Ação secundária do aviso, quando há duas opções.
+INPUT_CONTEXT_X	a_pe				ours	Pick up / carry	Picks up or carries the object the prompt points to.	Pegar / carregar	Pega ou carrega o objeto que o aviso indicar.
+INPUT_CONTEXT_Y	geral				ours	Interact / get in	Interacts with what the prompt shows or gets into the vehicle; in a puzzle, resets it.	Interagir / entrar no veículo	Interage com o que o aviso mostrar ou entra no veículo; num quebra-cabeça, recomeça.
+INPUT_COVER	a_pe	SETTINGS_CONTROLS_COVER		4913468e	title		Finds cover to hide from enemies and gunfire; press again to leave cover.		Encontra cobertura e se esconde de inimigos e tiros; aperte de novo para sair.
+INPUT_COVER_AIM	combate				ours	Aim from cover	Aims from cover, leaning out only as needed.	Mirar da cobertura	Mira a partir da cobertura, saindo do abrigo só o necessário.
+INPUT_COVER_TRANSITION	a_pe				ours	Move between cover	In cover, moves from one corner to another without exposing yourself.	Trocar de cobertura	Em cobertura, vai de um canto ao outro sem se expor.
+INPUT_DANCE_FLOURISH	a_pe			f1bf734b	ours	Dance flourish	While dancing, adds more elaborate flourishes.	Floreio de dança	Ao dançar, faz floreios mais elaborados.
+INPUT_DETONATE	combate	SETTINGS_CONTROLS_DETONATE			title		Detonates the explosives you placed.		Detona os explosivos que você plantou.
+INPUT_DOCUMENT_PAGE_NEXT	menus				ours	Document: next page	Turns to the next page of the open document.	Documento: página seguinte	Vira para a próxima página do documento aberto.
+INPUT_DOCUMENT_PAGE_PREV	menus				ours	Document: previous page	Goes back to the previous page of the open document.	Documento: página anterior	Volta para a página anterior do documento aberto.
+INPUT_DRAW_WEAPON	combate		15012c2d		title		While aiming, draws your last equipped weapon (with two long guns, the one in your off hand).		Mirando, saca a última arma equipada (com duas armas longas, a da mão não dominante).
+INPUT_DROP	a_pe				ours	Drop	Drops the object you are holding.	Largar objeto	Larga o objeto que você está segurando.
+INPUT_DROP_AMMO	combate				ours	Drop ammo	Drops ammo of the equipped weapon.	Largar munição	Larga munição da arma equipada.
+INPUT_DROP_WEAPON	combate				ours	Drop weapon	Drops the equipped weapon on the ground.	Largar arma	Larga a arma equipada no chão.
+INPUT_DUCK	a_pe	SETTINGS_CONTROLS_DUCK		052a7a39	title		Crouches to move quietly and stay hidden; press again to stand up.		Fica abaixado para se mover em silêncio e ficar escondido; aperte de novo para levantar.
+INPUT_DYNAMIC_REST_SCENARIO	a_pe		00e1187d		title		Sits or leans to rest where the game offers it.		Senta ou se encosta para descansar onde o jogo oferecer.
+INPUT_DYNAMIC_SCENARIO	a_pe				ours	Use the spot	Uses something in the scene where the prompt appears (sit, lean, handle an object).	Usar o lugar	Usa algo do cenário onde o aviso aparecer (sentar, encostar, mexer num objeto).
+INPUT_ENTER	a_pe	SETTINGS_CONTROLS_ENTER_INTERACT			title		Gets into the nearby vehicle or interacts with what is in front of you; hold while driving to stop before getting out.		Entra no veículo próximo ou interage com o que está à frente; segure dirigindo para parar antes de sair.
+INPUT_FOCUS_CAM_HOLD	camera				ours	Focus camera (hold)	While held, keeps the camera turned to the target.	Focar a câmera (segurar)	Enquanto segurada, mantém a câmera virada para o alvo.
+INPUT_HUD_QUICK_SELECT_RIGHT_AXIS_X:LEFT	a_pe				ours	Item wheel: select left	On the item wheel, points to the option left.	Roda de itens: escolher para a esquerda	Na roda de itens, aponta para a opção para a esquerda.
+INPUT_HUD_QUICK_SELECT_RIGHT_AXIS_X:RIGHT	a_pe				ours	Item wheel: select right	On the item wheel, points to the option right.	Roda de itens: escolher para a direita	Na roda de itens, aponta para a opção para a direita.
+INPUT_HUD_QUICK_SELECT_RIGHT_AXIS_Y:DOWN	a_pe				ours	Item wheel: select down	On the item wheel, points to the option down.	Roda de itens: escolher para baixo	Na roda de itens, aponta para a opção para baixo.
+INPUT_HUD_QUICK_SELECT_RIGHT_AXIS_Y:UP	a_pe				ours	Item wheel: select up	On the item wheel, points to the option up.	Roda de itens: escolher para cima	Na roda de itens, aponta para a opção para cima.
+INPUT_IGNITE	a_pe				ours	Ignite	Lights what the prompt points to (e.g. a fuse).	Acender	Acende o que o aviso indicar (ex.: um pavio).
+INPUT_INSPECT_ZOOM	menus				ours	Inspect: zoom	When inspecting an item, zooms in.	Inspecionar: zoom	Ao examinar um item, aproxima a visão.
+INPUT_INTERACT_HIT_CARRIABLE	combate				ours	Hit with carried object	Strikes with the object you are carrying.	Golpear com objeto	Golpeia com o objeto que você está carregando.
+INPUT_INTERACT_LOCKON	combate			7ebc72b1	ours	Interact with person	Hold while looking at someone to interact or talk with them.	Interagir com pessoa	Segure olhando para alguém para interagir ou conversar com a pessoa.
+INPUT_INTERACT_LOCKON_A	combate				ours	Interaction: main option	With a person in focus, picks the option the prompt shows (e.g. sell a vehicle).	Interação: opção principal	Com uma pessoa em foco, escolhe a opção que o aviso mostrar (ex.: vender um veículo).
+INPUT_INTERACT_LOCKON_NEG	combate			0098a935	ours	Threaten / Antagonize	With someone in focus, threatens or antagonizes them (e.g. aim at the clerk and demand the register's cash).	Ameaçar/Provocar	Com alguém em foco, ameaça ou provoca (ex.: mirar no atendente e exigir o dinheiro do caixa).
+INPUT_INTERACT_LOCKON_POS	combate		914b67cf	341a59ae	ours	Talk / Greet	With a person in focus, starts a conversation or greets them.	Conversar/Cumprimentar	Com uma pessoa em foco, puxa conversa ou cumprimenta.
+INPUT_INTERACT_LOCKON_ROB	combate				ours	Rob	With a person in focus, threatens and robs them.	Roubar	Com uma pessoa em foco, ameaça e rouba.
+INPUT_INTERACT_LOCKON_STUDY_BINOCULARS	combate			9299cdd1	ours	Study	Hold over an animal or vehicle to study it.	Analisar	Segure sobre um animal ou veículo para analisá-lo.
+INPUT_INTERACT_LOCKON_STUDY_BINOCULARS_ALT	combate				ours	Study (alternate)	Another key to study an animal or vehicle.	Analisar (alternativa)	Outra tecla para analisar um animal ou veículo.
+INPUT_INTERACT_LOCKON_TARGET_INFO	combate			96b1d373	ours	View info	Hold to see information about what is in focus (e.g. an animal's species).	Ver informações	Segure para ver informações sobre o que está em foco (ex.: a espécie de um animal).
+INPUT_INTERACT_LOCKON_TOGGLE	combate				ours	Interact (toggle)	Turns focus on a person on or off without holding the key.	Interagir com pessoa (liga/desliga)	Liga ou desliga o foco numa pessoa sem precisar segurar a tecla.
+INPUT_INTERACT_LOCKON_TRACK_ANIMAL	combate				ours	Track animal	With an animal in focus, follows its tracks.	Rastrear animal	Com um animal em foco, segue o rastro dele.
+INPUT_INTERACT_LOCKON_VEH	combate		d82655ba		ours	Interact (in vehicle)	Inside a vehicle, hold to look at and interact with people.	Interagir com pessoa (no veículo)	Dentro de um veículo, segure para olhar e interagir com pessoas.
+INPUT_INTERACT_LOCKON_Y	combate				ours	Demand valuables	Aiming your gun at someone, demands their valuables.	Exigir objetos de valor	Mirando a arma numa pessoa, exige que ela entregue os itens de valor.
+INPUT_INTERACT_MIDDLE_FINGER	combate				ours	Middle finger	Inside a vehicle, gives the middle finger.	Mostrar o dedo do meio	Dentro de um veículo, mostra o dedo do meio.
+INPUT_INTERACT_NEG	combate		7a9605f3	c2efd0a2	title		Aiming at someone (e.g. guards), hold to intimidate them into lowering their guard.		Mirando em alguém (ex.: guardas), segure para intimidar e fazer a pessoa baixar a guarda.
+INPUT_INTERACT_OPTION1	combate				ours	Locked-on: option 1	Extra interaction option the prompt shows.	Mira travada: opção 1	Opção extra da interação que o aviso mostrar.
+INPUT_INTERACT_OPTION2	combate				ours	Locked-on: option 2	Second extra interaction option the prompt shows.	Mira travada: opção 2	Segunda opção extra da interação que o aviso mostrar.
+INPUT_INTERACT_POS	combate				ours	Friendly interaction	Aiming at someone, responds in a friendly way (the opposite of intimidating).	Interação amigável	Mirando em alguém, responde de forma amigável (o contrário de intimidar).
+INPUT_JUMP	a_pe	SETTINGS_CONTROLS_JUMP		ad00fb85	title		Jumps or climbs; at the right moment, slides over a car's hood.		Pula ou escala; no momento certo, desliza sobre o capô de um carro.
+INPUT_LOOK_BEHIND	camera	SETTINGS_CONTROLS_LOOK_BEHIND		2727d89e	title		Hold to look behind you.		Segure para olhar para trás.
+INPUT_LOOK_DOWN_ONLY	camera				ours	Look down	Turns the camera down (besides the mouse).	Olhar para baixo	Gira a câmera para baixo (além do mouse).
+INPUT_LOOK_LEFT_ONLY	camera				ours	Look left	Turns the camera left (besides the mouse).	Olhar para a esquerda	Gira a câmera para a esquerda (além do mouse).
+INPUT_LOOK_RIGHT_ONLY	camera				ours	Look right	Turns the camera right (besides the mouse).	Olhar para a direita	Gira a câmera para a direita (além do mouse).
+INPUT_LOOK_UP_ONLY	camera				ours	Look up	Turns the camera up (besides the mouse).	Olhar para cima	Gira a câmera para cima (além do mouse).
+INPUT_LOOT	a_pe				ours	Loot	Searches a body or container and takes what is there.	Saquear	Revista um corpo ou um recipiente e pega o que houver.
+INPUT_LOOT2	a_pe				ours	Loot (2)	Another way to loot, used in some places.	Saquear (2)	Outra forma de saquear, usada em alguns lugares.
+INPUT_LOOT3	a_pe				ours	Loot (3)	One more way to loot, used in some places.	Saquear (3)	Mais uma forma de saquear, usada em alguns lugares.
+INPUT_MAINTAIN_RADAR_MODE	a_pe			4bf90abb	ours	Camera and nearby places (hold)	Hold to change the camera or see nearby places.	Câmera e lugares próximos (segurar)	Segure para mudar a câmera ou ver os lugares por perto.
+INPUT_MAP	geral	SETTINGS_CONTROLS_MAP			title		Opens the map (objectives, destinations and locations).		Abre o mapa (objetivos, destinos e locais).
+INPUT_MAP_POI	a_pe				ours	Mark point on map	Marks the indicated point of interest on the map.	Marcar ponto no mapa	Marca no mapa o ponto de interesse indicado.
+INPUT_MELEE_ATTACK	combate	SETTINGS_CONTROLS_MELEE		5d84d5f1	title		Punches or kicks; hold for a heavy attack; behind an enemy, takes them down quietly.		Soca ou chuta; segure para um ataque pesado; atrás de um inimigo, elimina em silêncio.
+INPUT_MELEE_ATTACK_HEAVY	combate				ours	Heavy melee attack	A strong, slower blow.	Ataque pesado (corpo a corpo)	Golpe forte e mais lento.
+INPUT_MELEE_ATTACK_HOLD_ON	combate		ce487f95		ours	Break open (hold)	Hold to break in or keep striking, when the prompt asks.	Arrombar (segurar)	Segure para arrombar ou golpear sem parar, quando o aviso pedir.
+INPUT_MELEE_ATTACK_LIGHT	combate				ours	Light melee attack	A quick blow.	Ataque leve (corpo a corpo)	Golpe rápido.
+INPUT_MELEE_BLOCK	combate	SETTINGS_CONTROLS_MELEE_DODGE		df5f2ccf	title		Hold to block; press at the right moment to dodge or counter.		Segure para bloquear; aperte no momento certo para se esquivar ou contra-atacar.
+INPUT_MELEE_COUNTER	combate				ours	Counter	In a fight, counterattacks at the right moment.	Contra-atacar	Na luta, contra-ataca no momento certo.
+INPUT_MELEE_FIRE	combate				ours	Fire in melee	Fires point-blank during a melee fight.	Atirar na luta	Atira à queima-roupa durante uma luta corpo a corpo.
+INPUT_MELEE_FIRE_HOLD_ON	combate				ours	Fire in melee (hold)	Hold to fire point-blank during the fight.	Atirar na luta (segurar)	Segure para atirar à queima-roupa durante a luta.
+INPUT_MELEE_GRAPPLE	combate	SETTINGS_CONTROLS_MELEE_GRAPPLE			title		Hold to grab your opponent; while grabbing, attack to chain blows.		Segure para agarrar o oponente; agarrando, ataque para emendar golpes.
+INPUT_MELEE_GRAPPLE_AUTO_GRAB	combate				ours	Grab from behind	Hold behind an enemy to grab them; then attack repeatedly to take them down quietly.	Agarrar por trás	Segure atrás de um inimigo para agarrá-lo; depois ataque várias vezes para eliminá-lo em silêncio.
+INPUT_MELEE_GRAPPLE_HOLD_ON	combate				ours	Grapple (hold)	Hold to keep your opponent grabbed.	Agarrar (segurar)	Segure para manter o oponente agarrado.
+INPUT_MELEE_STRAFE	combate				ours	Strafe in melee	In a fight, keeps focus on your opponent and moves sideways.	Andar de lado na luta	Na luta, mantém o foco no oponente e anda de lado.
+INPUT_MINIGAME_ACTION	minijogos				ours	Minigame action	Main action of a minigame.	Ação do minijogo	Ação principal de um minijogo.
+INPUT_MINIGAME_QUIT	minijogos				ours	Quit minigame	Leaves the current minigame.	Sair do minijogo	Sai do minijogo atual.
+INPUT_MOVE_DOWN_ONLY	a_pe				ours	Walk back	Moves back (also used in minigames, such as the golf swing). Variant read by parts of the game that use only this direction: keep the same key as the main row.	Andar para trás	Anda para trás (também usado em minijogos, como a tacada do golfe). Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_MOVE_LEFT_ONLY	a_pe				ours	Walk left	Moves left (also used in minigames, such as the golf swing). Variant read by parts of the game that use only this direction: keep the same key as the main row.	Andar para a esquerda	Anda para a esquerda (também usado em minijogos, como a tacada do golfe). Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_MOVE_LR:LEFT	a_pe				ours	Walk left	Moves left (also used in minigames, such as the golf swing).	Andar para a esquerda	Anda para a esquerda (também usado em minijogos, como a tacada do golfe).
+INPUT_MOVE_LR:RIGHT	a_pe				ours	Walk right	Moves right (also used in minigames, such as the golf swing).	Andar para a direita	Anda para a direita (também usado em minijogos, como a tacada do golfe).
+INPUT_MOVE_RIGHT_ONLY	a_pe				ours	Walk right	Moves right (also used in minigames, such as the golf swing). Variant read by parts of the game that use only this direction: keep the same key as the main row.	Andar para a direita	Anda para a direita (também usado em minijogos, como a tacada do golfe). Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_MOVE_UD:DOWN	a_pe				ours	Walk back	Moves back (also used in minigames, such as the golf swing).	Andar para trás	Anda para trás (também usado em minijogos, como a tacada do golfe).
+INPUT_MOVE_UD:UP	a_pe				ours	Walk forward	Moves forward (also used in minigames, such as the golf swing).	Andar para a frente	Anda para frente (também usado em minijogos, como a tacada do golfe).
+INPUT_MOVE_UP_ONLY	a_pe				ours	Walk forward	Moves forward (also used in minigames, such as the golf swing). Variant read by parts of the game that use only this direction: keep the same key as the main row.	Andar para a frente	Anda para frente (também usado em minijogos, como a tacada do golfe). Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_MP_TEXT_CHAT_ALL	a_pe				ours	Text chat (all)	Opens text chat with all players (online mode).	Bate-papo (todos)	Abre o bate-papo de texto com todos os jogadores (modo online).
+INPUT_NEXT_CAMERA	camera	SETTINGS_CONTROLS_CAMERA_DISTANCE			title		Changes the camera distance, including first-person view.		Troca a distância da câmera, inclusive a visão em 1ª pessoa.
+INPUT_NEXT_CAMERA_ALT	camera				ours	Camera distance (alternate)	Another key to change the camera distance.	Distância de câmera (alternativa)	Outra tecla para trocar a distância da câmera.
+INPUT_NEXT_WEAPON	combate				ours	Weapon: next	Switches to the next weapon.	Arma seguinte	Passa para a próxima arma.
+INPUT_ON_FOOT_NEXT_RADIO	a_pe				ours	Next radio station (on foot)	On foot, with headphones, switches to the next radio station.	Próxima estação de rádio (a pé)	A pé, com fones de ouvido, passa para a próxima estação de rádio.
+INPUT_ON_FOOT_RADIO_ON_OFF	a_pe				ours	Radio on/off (on foot)	On foot, with headphones, turns the radio on or off.	Ligar/desligar o rádio (a pé)	A pé, com fones de ouvido, liga ou desliga o rádio.
+INPUT_OPEN_PHOTO_MODE	a_pe				ours	Photo mode	Opens photo mode to take pictures of the scene.	Modo foto	Abre o modo foto para fotografar a cena.
+INPUT_OPEN_VEHICLE_TRUNK_MENU	a_pe		484a9146		ours	Vehicle inventory (trunk/hood)	Near one of your vehicles, opens the trunk (the game's prompt says Inventory); at the hood, shows the engine details.	Inventário do veículo (porta-malas/capô)	Perto de um veículo seu, abre o porta-malas (o aviso do jogo diz Inventário); pelo capô, mostra os detalhes do motor.
+INPUT_OPEN_WHEEL_MENU	inventario	SETTINGS_CONTROLS_LOADOUT		9620d7e5	title		Opens the weapon wheel: you can carry two sidearms and two long guns; release to equip the chosen one.		Abre a roda de armas: dá para levar duas armas curtas e duas longas; solte para equipar a escolhida.
+INPUT_PARACHUTE_DEPLOY	paraquedas	SETTINGS_CONTROLS_PARACHUTE_OPEN			title		Opens the parachute at the right moment of the fall.		Abre o paraquedas no momento certo da queda.
+INPUT_PC_FREE_LOOK	minijogos				ours	Look around	While held, turns the camera freely without changing where the character or vehicle faces.	Olhar em volta	Enquanto segurada, gira a câmera livremente sem mudar a direção do personagem ou do veículo.
+INPUT_PHONE	geral	SETTINGS_CONTROLS_PHONE		7b895a00	title		Takes out the phone (calls, apps and shortcuts).		Pega o celular (ligações, aplicativos e atalhos).
+INPUT_PHONE_CAMERA_TAP	camera				ours	Phone camera: take photo	With the phone camera open, takes the picture.	Câmera do celular: tirar foto	Com a câmera do celular aberta, tira a foto.
+INPUT_PHOTO_MODE	modo_foto				ours	Photo mode	Opens photo mode.	Modo foto	Abre o modo foto.
+INPUT_PICKUP	a_pe		4c618288		ours	Pick up (weapon or item)	Picks up the weapon or item in the prompt (the prompt shows its name, e.g. Duke 1922 Pistol); at pool, takes a cue.	Pegar (arma ou item)	Pega do chão a arma ou o item do aviso (o aviso mostra o nome, ex.: Pistola Duke 1922); na sinuca, pega o taco.
+INPUT_PICKUP_CARRIABLE	a_pe				ours	Pick up object	Picks up an object you can carry (box, bag).	Pegar objeto	Pega um objeto que dá para carregar (caixa, saco).
+INPUT_PICKUP_CARRIABLE2	a_pe				ours	Pick up object (2)	Another way to pick up a carriable object.	Pegar objeto (2)	Outra forma de pegar um objeto que dá para carregar.
+INPUT_PING	a_pe				ours	Ping (online)	Marks a point in the world for other players (online mode).	Marcar ponto (online)	Marca um ponto do mundo para os outros jogadores (modo online).
+INPUT_PING_SP	a_pe		e94887c2		title		During quick navigation, sets the marker you are looking at as your destination.		Durante a navegação rápida, define como destino o marcador para onde você está olhando.
+INPUT_PLAYER_MENU	inventario				ours	Quick menu (radio and vehicle)	Hold to choose a radio station (with headphones, on foot) or see vehicle info while driving.	Menu rápido (rádio e veículo)	Segure para escolher a estação de rádio (com fones, a pé) ou ver as informações do veículo enquanto dirige.
+INPUT_POI_CYCLE_NEXT	a_pe				ours	Next point of interest	Goes to the next marked point of interest.	Próximo ponto de interesse	Passa para o próximo ponto de interesse marcado.
+INPUT_POI_CYCLE_PREV	a_pe				ours	Previous point of interest	Goes back to the previous point of interest.	Ponto de interesse anterior	Volta para o ponto de interesse anterior.
+INPUT_PREV_CAMERA	camera				ours	Camera distance (previous)	Goes back to the previous camera distance.	Distância de câmera (anterior)	Volta para a distância de câmera anterior.
+INPUT_PREV_WEAPON	combate				ours	Weapon: previous	Goes back to the previous weapon.	Arma anterior	Volta para a arma anterior.
+INPUT_PROMPT_PAGE_NEXT	inventario				ours	Prompt: next page	Goes to the next page of a help message.	Aviso: página seguinte	Passa para a próxima página de uma mensagem de ajuda.
+INPUT_PUSH_TO_TALK	gestos				ours	Talk (hold)	While held, talks on voice chat (online mode).	Falar (segurar)	Enquanto segurada, fala no bate-papo de voz (modo online).
+INPUT_QUICK_EQUIP_ITEM	a_pe				ours	Quick equip item	Quickly equips the item chosen in the shortcut.	Equipar item (atalho)	Equipa rapidamente o item escolhido no atalho.
+INPUT_QUICK_SWAP_WEAPON	combate				ours	Quick swap weapon (aiming)	While aiming, swaps to another weapon without opening the loadout (sometimes faster than reloading).	Troca rápida de arma (mirando)	Enquanto mira, troca para outra arma sem abrir o Inventário (às vezes é mais rápido que recarregar).
+INPUT_QUICK_THROW_AIM	combate				ours	Quick throw (aiming)	While aiming a firearm, hold to quickly throw the last equipped explosive.	Arremessar rápido (mirando)	Mirando uma arma de fogo, segure para lançar rapidamente o último explosivo equipado.
+INPUT_QUICK_USE_ITEM	inventario				ours	Use quick item	Instantly uses the chosen quick item.	Usar item rápido	Usa na hora o item rápido escolhido.
+INPUT_QUICK_USE_ITEM_ALT	a_pe				ours	Quick use item (alternate)	Another key to use the quick item.	Uso rápido de item (alternativa)	Outra tecla para usar o item rápido.
+INPUT_QUIT	a_pe				ours	Quit	Leaves the current activity, when the game allows it.	Sair	Sai da atividade atual, quando o jogo permitir.
+INPUT_RACE_QUIT	a_pe				ours	Quit race	Abandons the current race.	Sair da corrida	Abandona a corrida em andamento.
+INPUT_RACE_RESPAWN	a_pe				ours	Respawn (race)	In a race, goes back to the last checkpoint.	Voltar à pista (corrida)	Na corrida, volta ao último ponto de controle.
+INPUT_RADIAL_MENU_NAV_LR:LEFT	inventario				ours	Selection wheel: point left	On a selection wheel (weapons, items), points to the option left.	Roda de seleção: apontar para a esquerda	Numa roda de seleção (armas, itens), aponta para a opção para a esquerda.
+INPUT_RADIAL_MENU_NAV_LR:RIGHT	inventario				ours	Selection wheel: point right	On a selection wheel (weapons, items), points to the option right.	Roda de seleção: apontar para a direita	Numa roda de seleção (armas, itens), aponta para a opção para a direita.
+INPUT_RADIAL_MENU_NAV_UD:DOWN	inventario				ours	Selection wheel: point down	On a selection wheel (weapons, items), points to the option down.	Roda de seleção: apontar para baixo	Numa roda de seleção (armas, itens), aponta para a opção para baixo.
+INPUT_RADIAL_MENU_NAV_UD:UP	inventario				ours	Selection wheel: point up	On a selection wheel (weapons, items), points to the option up.	Roda de seleção: apontar para cima	Numa roda de seleção (armas, itens), aponta para a opção para cima.
+INPUT_RELOAD	combate				ours	Reload	Reloads the equipped weapon.	Recarregar	Recarrega a arma equipada.
+INPUT_REVEAL_HUD	a_pe	SETTINGS_CONTROLS_HUD		a48a413d	title		Shows the current objective, your money and the minimap; hold to see nearby tasks and places (quick navigation).		Mostra o objetivo atual, o dinheiro e o minimapa; segure para ver tarefas e locais próximos (navegação rápida).
+INPUT_REVIVE	a_pe				ours	Revive	Revives a downed ally.	Reanimar	Reanima um aliado caído.
+INPUT_SCRIPT_LEFT_AXIS_X:LEFT	a_pe				ours	Mission action: move left	Movement used at special moments of missions and activities.	Ação de missão: mover para a esquerda	Movimento usado em momentos especiais de missões e atividades.
+INPUT_SCRIPT_LEFT_AXIS_X:RIGHT	a_pe				ours	Mission action: move right	Movement used at special moments of missions and activities.	Ação de missão: mover para a direita	Movimento usado em momentos especiais de missões e atividades.
+INPUT_SCRIPT_LEFT_AXIS_Y:DOWN	a_pe				ours	Mission action: move back	Movement used at special moments of missions and activities.	Ação de missão: mover para trás	Movimento usado em momentos especiais de missões e atividades.
+INPUT_SCRIPT_LEFT_AXIS_Y:UP	a_pe				ours	Mission action: move forward	Movement used at special moments of missions and activities.	Ação de missão: mover para frente	Movimento usado em momentos especiais de missões e atividades.
+INPUT_SELECT_ITEM_WHEEL	inventario				ours	Item wheel	Opens the item menu.	Roda de itens	Abre o menu de itens.
+INPUT_SELECT_NEXT_WEAPON	combate	SETTINGS_CONTROLS_QUICK_SWAP			title		Switches to the next weapon.		Troca para a próxima arma.
+INPUT_SELECT_PREV_WEAPON	combate				ours	Previous weapon	Switches to the previous weapon.	Arma anterior	Troca para a arma anterior.
+INPUT_SELECT_RADAR_MODE	hud				ours	Info (tap) / radar mode (hold)	Press to see info; hold to see camera options and all places of interest.	Informações (tocar) / radar (segurar)	Aperte para ver informações; segure para ver as opções de câmera e todos os locais de interesse.
+INPUT_SHOP_BUY	combate				ours	Shop: buy	In a shop, opens the menu and buys the chosen item.	Loja: comprar	Na loja, abre o menu e compra o item escolhido.
+INPUT_SHOP_SELL	combate				ours	Shop: sell	In a shop, sells the chosen item.	Loja: vender	Na loja, vende o item escolhido.
+INPUT_SHOP_SPECIAL	combate				ours	Shop: special action	In a shop, uses the special function the prompt shows.	Loja: ação especial	Na loja, usa a função especial que o aviso mostrar.
+INPUT_SHOVE	a_pe		aeb1fadf		ours+title	Shove vehicle	Hold to push a vehicle harder or flip back a vehicle that rolled over.		Segure para empurrar um veículo com mais força ou desvirar um veículo capotado.
+INPUT_SHOW_SWITCH_CHARACTER	a_pe		24472c83	91e16452	title		Hold for partner actions: split up, ask for help, hand over bags, ask them to drive.		Segure para as ações com o parceiro: separar-se, pedir ajuda, entregar sacolas, pedir para ele dirigir.
+INPUT_SKIP_CUTSCENE	a_pe				ours	Skip cutscene	Skips the current cutscene.	Pular cena	Pula a cena em andamento.
+INPUT_SNIPER_ZOOM:DOWN	combate				ours	Scope zoom: out	With a scope, zooms out.	Zoom da mira: afastar	Com a luneta, afasta o zoom.
+INPUT_SNIPER_ZOOM:UP	combate				ours	Scope zoom: in	With a scope, zooms in.	Zoom da mira: aproximar	Com a luneta, aproxima o zoom.
+INPUT_SNIPER_ZOOM_IN_ONLY	combate	SETTINGS_CONTROLS_SCOPE_ZOOM_IN			title		With a scope, zooms in.		Com a luneta, aproxima o zoom.
+INPUT_SNIPER_ZOOM_IN_SECONDARY	combate				ours	Zoom in (secondary)	Another key to zoom in.	Aumentar o zoom (outra tecla)	Outra tecla para aumentar o zoom.
+INPUT_SNIPER_ZOOM_OUT_ONLY	combate	SETTINGS_CONTROLS_SCOPE_ZOOM_OUT			title		With a scope, zooms out.		Com a luneta, afasta o zoom.
+INPUT_SNIPER_ZOOM_OUT_SECONDARY	combate				ours	Zoom out (secondary)	Another key to zoom out.	Diminuir o zoom (outra tecla)	Outra tecla para diminuir o zoom.
+INPUT_SPECIAL_ABILITY	combate		2dc45e82	8bb9dadc	title		Uses Focus: slows time, highlights nearby items and shows the direction of unusual noises.		Usa o Foco: desacelera o tempo, destaca itens próximos e mostra a direção de ruídos estranhos.
+INPUT_SPECIAL_ABILITY_ACTION	combate				ours	Focus action	Extra action while Focus is active.	Ação do Foco	Ação extra enquanto o Foco está ativo.
+INPUT_SPRINT	a_pe	SETTINGS_CONTROLS_SPRINT		67f001cc	title		Runs; press again (or repeatedly) to run faster.		Corre; aperte de novo (ou várias vezes) para correr mais rápido.
+INPUT_STUNT_JUMP_AUTO_START	a_pe				ours	Stunt jump: start	Starts a stunt jump.	Salto acrobático: começar	Começa um salto acrobático.
+INPUT_STUNT_JUMP_RETRY	a_pe				ours	Stunt jump: retry	Tries the stunt jump again.	Salto acrobático: tentar de novo	Tenta o salto acrobático de novo.
+INPUT_SURRENDER	a_pe				ours	Surrender	Raises your hands and surrenders.	Render-se	Levanta as mãos e se rende.
+INPUT_SWITCH_CAMERA	camera				ours	Switch camera	Changes the camera type.	Trocar câmera	Troca o tipo de câmera.
+INPUT_SWITCH_CHARACTER	a_pe		2c4348c8	9a6ef5ed	ours+title	Switch character	With the partner menu open, switches between Jason and Lucia.		Com o menu do parceiro aberto, troca entre Jason e Lucia.
+INPUT_SWITCH_FIRING_MODE	combate				ours	Firing mode	Changes the weapon's firing mode (e.g. automatic or semi-automatic).	Modo de tiro	Troca o modo de disparo da arma (ex.: automático ou semiautomático).
+INPUT_SWITCH_SHOULDER	combate	SETTINGS_CONTROLS_SWITCH_SHOULDER			title		While aiming a firearm, moves the camera from one shoulder to the other.		Mirando uma arma de fogo, passa a câmera de um ombro para o outro.
+INPUT_TAG_TARGET	a_pe			0755b0b7	ours	Tag target	Tags the enemy you aim at to keep track of them.	Marcar inimigo	Marca o inimigo mirado para acompanhá-lo.
+INPUT_TALK	a_pe				ours	Talk	Talks to the nearby person.	Falar	Fala com a pessoa próxima.
+INPUT_THROW_CANCEL	combate				ours	Release / Cancel	Releases what you are holding or cancels the throw.	Soltar/Cancelar	Solta o que está segurando ou cancela o arremesso.
+INPUT_TOGGLE_HAND_HOLD	a_pe		47b781be		title		When Jason and Lucia are together, takes or lets go of your partner's hand.		Quando Jason e Lucia estão juntos, dá ou solta a mão do parceiro.
+INPUT_TOGGLE_HOLSTER	combate	SETTINGS_CONTROLS_HOLSTER			title		Quickly equips or holsters your weapon.		Equipa ou guarda a arma rapidamente.
+INPUT_TOGGLE_WEAPON_SCOPE	combate				ours	Toggle weapon scope	Turns the weapon's scope (or optic sight) on or off.	Usar a luneta da arma	Liga ou desliga a luneta (ou mira óptica) da arma.
+INPUT_VEHICLE_RESET	a_pe				ours	Reset vehicle	Puts the vehicle back on the track or upright (races and activities).	Reposicionar veículo	Coloca o veículo de volta na pista ou de pé (corridas e atividades).
+INPUT_VEH_DETACH	veiculo				ours	Detach from vehicle	Detaches the trailer or whatever is attached to the vehicle.	Soltar do veículo	Solta o reboque ou o que estiver preso ao veículo.
+INPUT_VEH_EXIT	veiculo	SETTINGS_CONTROLS_VEHICLE_EXIT		6f580e6f	title		Gets out of the vehicle; press twice while piloting a boat to let go of the helm and keep the course.		Sai do veículo; aperte duas vezes pilotando um barco para soltar o leme e manter a rota.
+INPUT_VEH_SMASH_WINDOW	veiculo		dbb9bc57		title		Smashes a locked vehicle's window to break in (sets off the alarm).		Quebra a janela de um veículo trancado para invadir (dispara o alarme).
+INPUT_VEH_TRANSITION	veiculo				ours	Vehicle transition	Used when the game asks you to move from one vehicle to another.	Passar para outro veículo	Usado quando o jogo pede para passar de um veículo para outro.
+INPUT_VEH_TRAVERSAL	veiculo				ours	Climb over vehicle	Climbs over the vehicle when the prompt appears.	Atravessar o veículo	Passa por cima do veículo quando o aviso aparecer.
+INPUT_WEAPON_SPECIAL	combate		c6b8008b		ours	Weapon flashlight	While aiming, turns the weapon's tactical flashlight on and off.	Lanterna da arma	Mirando, liga e desliga a lanterna tática da arma.
+INPUT_WEAPON_SPECIAL_THREE	combate			11e68872	ours	Night vision goggles	Hold to turn the night vision goggles on or off.	Óculos de visão noturna	Segure para ligar ou desligar os óculos de visão noturna.
+INPUT_WEAPON_SPECIAL_TWO	combate				ours	Weapon special (2)	Second extra function of the equipped weapon.	Função especial da arma (2)	Segunda função extra da arma equipada.
+INPUT_WEAPON_SUB_ACTION	combate				ours	Pour fuel	With a gas can, hold to pour fuel (and then start a fire).	Despejar combustível	Com um galão de gasolina, segure para despejar combustível (e depois provocar um incêndio).
+INPUT_INTERACT_LOCKON_NEG_ALTERNATE	veiculo				ours	Yell at pedestrians	From a vehicle, yells at nearby pedestrians or drivers.	Gritar com pedestres	Do veículo, grita com pedestres ou motoristas por perto.
+INPUT_SCRIPTED_FLY_LR:LEFT	aeronaves				ours	Mission flight: left	Flight control used in specific missions.	Voo de missão: para a esquerda	Controle de voo usado em missões específicas.
+INPUT_SCRIPTED_FLY_LR:RIGHT	aeronaves				ours	Mission flight: right	Flight control used in specific missions.	Voo de missão: para a direita	Controle de voo usado em missões específicas.
+INPUT_SCRIPTED_FLY_UD:DOWN	aeronaves				ours	Mission flight: back	Flight control used in specific missions.	Voo de missão: para trás	Controle de voo usado em missões específicas.
+INPUT_SCRIPTED_FLY_UD:UP	aeronaves				ours	Mission flight: forward	Flight control used in specific missions.	Voo de missão: para frente	Controle de voo usado em missões específicas.
+INPUT_SCRIPTED_FLY_ZDOWN	aeronaves				ours	Mission flight: down	Loses altitude in mission flight.	Voo de missão: descer	Perde altitude no voo de missão.
+INPUT_SCRIPTED_FLY_ZUP	aeronaves				ours	Mission flight: up	Gains altitude in mission flight.	Voo de missão: subir	Ganha altitude no voo de missão.
+INPUT_STUNT_JUMP_CANCEL_CINEMATIC_CAMERA	veiculo			d4a97e25	ours	Exit stunt camera	During a stunt jump, leaves the cinematic camera.	Sair da câmera do salto	Durante um salto acrobático, sai da câmera cinematográfica.
+INPUT_VEHICLE_MELEE	combate		dc22b67e	e370e06b	ours	Kick (bike)	While riding, kicks whoever is beside you.	Chutar (moto ou bicicleta)	Pilotando, chuta quem estiver ao lado.
+INPUT_VEH_ACCELERATE	veiculo	SETTINGS_CONTROLS_VEHICLE_ACCELERATE			title		Accelerates the vehicle.		Acelera o veículo.
+INPUT_VEH_AIM	veiculo				ours	Vehicle: aim	Aims with the vehicle's weapon or with your own, from inside the vehicle.	Veículo: mirar	Mira com a arma do veículo ou com a sua arma, de dentro do veículo.
+INPUT_VEH_ATTACK	veiculo			67924091	ours	Vehicle: fire	Fires the vehicle's weapon or your drawn sidearm.	Veículo: atirar	Atira com a arma do veículo ou com a arma curta sacada.
+INPUT_VEH_AUTODRIVE_TOGGLE	veiculo		6c3f075b		title		In the vehicle's cinematic camera, hold to turn on Auto Drive to your destination.		Na câmera cinematográfica do veículo, segure para ligar o piloto automático até o destino.
+INPUT_VEH_BOAT_ACCELERATE	veiculo				ours	Boat: accelerate	Accelerates the boat.	Barco: acelerar	Acelera o barco.
+INPUT_VEH_BOAT_AIM	veiculo				ours	Boat: aim	Aims from the boat.	Barco: mirar	Mira a partir do barco.
+INPUT_VEH_BOAT_ATTACK	veiculo				ours	Boat: fire	Fires from the boat.	Barco: atirar	Atira a partir do barco.
+INPUT_VEH_BOAT_BRAKE	veiculo				ours	Boat: brake / reverse	Slows the boat down or reverses.	Barco: frear/dar ré	Freia o barco ou dá ré.
+INPUT_VEH_BOAT_STRAFE	veiculo				ours	Boat: strafe	Moves the boat sideways.	Barco: deslizar de lado	Desloca o barco de lado.
+INPUT_VEH_BOAT_STRAFE_LEFT	veiculo				ours	Boat: strafe left	Moves the boat to the left without turning.	Barco: deslizar para a esquerda	Desloca o barco para a esquerda sem virar.
+INPUT_VEH_BOAT_STRAFE_RIGHT	veiculo				ours	Boat: strafe right	Moves the boat to the right without turning.	Barco: deslizar para a direita	Desloca o barco para a direita sem virar.
+INPUT_VEH_BOAT_TURN_LEFT_ONLY	veiculo				ours	Boat: turn left (variant)	Turns the boat left. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Barco: virar para a esquerda (variante)	Vira o barco para a esquerda. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_BOAT_TURN_LR:LEFT	veiculo				ours	Boat: turn left	Turns the boat left.	Barco: virar para a esquerda	Vira o barco para a esquerda.
+INPUT_VEH_BOAT_TURN_LR:RIGHT	veiculo				ours	Boat: turn right	Turns the boat right.	Barco: virar para a direita	Vira o barco para a direita.
+INPUT_VEH_BOAT_TURN_RIGHT_ONLY	veiculo				ours	Boat: turn right (variant)	Turns the boat right. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Barco: virar para a direita (variante)	Vira o barco para a direita. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_BRAKE	veiculo	SETTINGS_CONTROLS_VEHICLE_BRAKE		fc30f2a7	title		Brakes; hold to reverse.		Freia; segure para dar ré.
+INPUT_VEH_CAR_ACCELERATE	veiculo				ours	Car: accelerate	Accelerates the car.	Carro: acelerar	Acelera o carro.
+INPUT_VEH_CAR_AIM	veiculo				ours	Car: aim	Aims from inside the car.	Carro: mirar	Mira de dentro do carro.
+INPUT_VEH_CAR_ATTACK	veiculo				ours	Car: fire	While driving, fires your sidearm.	Carro: atirar	Dirigindo, atira com a arma curta.
+INPUT_VEH_CAR_BOOST	veiculo				ours	Car: boost	Uses the car's boost, when it has one.	Carro: turbo	Usa o turbo do carro, quando ele tiver.
+INPUT_VEH_CAR_BRAKE	veiculo				ours	Car: brake / reverse	Brakes the car; hold to reverse.	Carro: frear/dar ré	Freia o carro; segure para dar ré.
+INPUT_VEH_CAR_TURN_LEFT_ONLY	veiculo				ours	Car: turn left (variant)	Turns the car left. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Carro: virar para a esquerda (variante)	Vira o carro para a esquerda. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_CAR_TURN_LR:LEFT	veiculo				ours	Car: turn left	Turns the car left.	Carro: virar para a esquerda	Vira o carro para a esquerda.
+INPUT_VEH_CAR_TURN_LR:RIGHT	veiculo				ours	Car: turn right	Turns the car right.	Carro: virar para a direita	Vira o carro para a direita.
+INPUT_VEH_CAR_TURN_RIGHT_ONLY	veiculo				ours	Car: turn right (variant)	Turns the car right. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Carro: virar para a direita (variante)	Vira o carro para a direita. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_DROP_PROJECTILE	veiculo				ours	Drop cargo	Flying over the drop point, releases the packages (or the vehicle's projectile).	Soltar carga	Voando sobre o ponto de entrega, solta os pacotes (ou o projétil do veículo).
+INPUT_VEH_DUCK	veiculo	SETTINGS_CONTROLS_VEHICLE_DUCK			title		Hold inside a vehicle to duck and hide from the police.		Segure dentro do veículo para se abaixar e se esconder da polícia.
+INPUT_VEH_FLY_ATTACK	aeronaves				ours	Aircraft: fire	Fires the aircraft's weapon.	Aeronave: atirar	Atira com a arma da aeronave.
+INPUT_VEH_FLY_PITCH_DOWN_ONLY	aeronaves				ours	Aircraft: pitch down (variant)	Tilts the nose down; on a drone, hold to keep momentum. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Aeronave: inclinar o nariz para baixo (variante)	Inclina o nariz para baixo; num drone, segure para manter o impulso. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_FLY_PITCH_UD:DOWN	aeronaves				ours	Aircraft: pitch down	Tilts the aircraft's nose down.	Aeronave: inclinar o nariz para baixo	Inclina o nariz da aeronave para baixo.
+INPUT_VEH_FLY_PITCH_UD:UP	aeronaves				ours	Aircraft: pitch up	Tilts the aircraft's nose up.	Aeronave: inclinar o nariz para cima	Inclina o nariz da aeronave para cima.
+INPUT_VEH_FLY_PITCH_UP_ONLY	aeronaves				ours	Aircraft: pitch up (variant)	Tilts the aircraft's nose up. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Aeronave: inclinar o nariz para cima (variante)	Inclina o nariz da aeronave para cima. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_FLY_ROLL_LEFT_ONLY	aeronaves				ours	Aircraft: roll left (variant)	Banks the aircraft's wings left. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Aeronave: girar para a esquerda (variante)	Inclina as asas da aeronave para a esquerda. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_FLY_ROLL_LR:LEFT	aeronaves				ours	Aircraft: roll left	Banks the aircraft's wings left.	Aeronave: girar para a esquerda	Inclina as asas da aeronave para a esquerda.
+INPUT_VEH_FLY_ROLL_LR:RIGHT	aeronaves				ours	Aircraft: roll right	Banks the aircraft's wings right.	Aeronave: girar para a direita	Inclina as asas da aeronave para a direita.
+INPUT_VEH_FLY_ROLL_RIGHT_ONLY	aeronaves				ours	Aircraft: roll right (variant)	Banks the aircraft's wings right. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Aeronave: girar para a direita (variante)	Inclina as asas da aeronave para a direita. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_FLY_SELECT_NEXT_WEAPON	aeronaves				ours	Aircraft: next weapon	Switches to the aircraft's next weapon.	Aeronave: próxima arma	Passa para a próxima arma da aeronave.
+INPUT_VEH_FLY_SELECT_PREV_WEAPON	aeronaves				ours	Aircraft: previous weapon	Goes back to the aircraft's previous weapon.	Aeronave: arma anterior	Volta para a arma anterior da aeronave.
+INPUT_VEH_FLY_SELECT_TARGET_LEFT	aeronaves				ours	Aircraft: target left	Switches the locked target to the one on the left.	Aeronave: alvo à esquerda	Troca o alvo travado para o da esquerda.
+INPUT_VEH_FLY_SELECT_TARGET_RIGHT	aeronaves				ours	Aircraft: target right	Switches the locked target to the one on the right.	Aeronave: alvo à direita	Troca o alvo travado para o da direita.
+INPUT_VEH_FLY_THROTTLE_DOWN	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_THROTTLE_DOWN			title		Hold to descend or slow down.		Segure para descer ou perder velocidade.
+INPUT_VEH_FLY_THROTTLE_UP	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_THROTTLE_UP			title		Hold to take off and gain altitude.		Segure para decolar e ganhar altitude.
+INPUT_VEH_FLY_VERTICAL_FLIGHT_MODE	aeronaves				ours	Aircraft: vertical flight mode	Turns vertical flight on or off on aircraft that have it.	Aeronave: modo de voo vertical	Liga ou desliga o voo vertical nas aeronaves que têm esse modo.
+INPUT_VEH_FLY_YAW_LEFT	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_YAW_LEFT		b5294d46	title		Hold to turn the aircraft left.		Segure para virar a aeronave para a esquerda.
+INPUT_VEH_FLY_YAW_RIGHT	aeronaves	SETTINGS_CONTROLS_AIRCRAFT_YAW_RIGHT		b5294d46	title		Hold to turn the aircraft right.		Segure para virar a aeronave para a direita.
+INPUT_VEH_GRAPPLING_HOOK	veiculo				ours	Vehicle grappling hook	Uses the vehicle's hook, when it has one.	Gancho do veículo	Usa o gancho do veículo, quando ele tiver um.
+INPUT_VEH_GUN_LR:LEFT	veiculo				ours	Vehicle gun: aim left	Moves the vehicle weapon's aim left.	Arma do veículo: mirar para a esquerda	Move a mira da arma do veículo para a esquerda.
+INPUT_VEH_GUN_LR:RIGHT	veiculo				ours	Vehicle gun: aim right	Moves the vehicle weapon's aim right.	Arma do veículo: mirar para a direita	Move a mira da arma do veículo para a direita.
+INPUT_VEH_GUN_UD:DOWN	veiculo				ours	Vehicle gun: aim down	Moves the vehicle weapon's aim down.	Arma do veículo: mirar para baixo	Move a mira da arma do veículo para baixo.
+INPUT_VEH_GUN_UD:UP	veiculo				ours	Vehicle gun: aim up	Moves the vehicle weapon's aim up.	Arma do veículo: mirar para cima	Move a mira da arma do veículo para cima.
+INPUT_VEH_HANDBRAKE	veiculo	SETTINGS_CONTROLS_VEHICLE_HANDBRAKE			title		Pulls the handbrake; hold while steering to one side for a tighter turn.		Puxa o freio de mão; segure manobrando para um lado para fazer uma curva mais fechada.
+INPUT_VEH_HANDBRAKE_ALT	veiculo				ours	Handbrake (alternate)	Another key for the handbrake.	Freio de mão (alternativa)	Outra tecla para o freio de mão.
+INPUT_VEH_HEADLIGHT	veiculo	SETTINGS_CONTROLS_VEHICLE_HEADLIGHTS			title		Turns the headlights on or off.		Liga ou desliga o farol.
+INPUT_VEH_HEADLIGHT_NEXT	veiculo				ours	Headlights: next mode	Changes the headlight mode (low/high beam).	Farol: próximo modo	Troca o modo do farol (baixo/alto).
+INPUT_VEH_HELI_STRAFE	aeronaves				ours	Helicopter: strafe	Moves the helicopter sideways.	Helicóptero: deslizar de lado	Desloca o helicóptero de lado.
+INPUT_VEH_HORN	veiculo	SETTINGS_CONTROLS_VEHICLE_HORN		606fa9c4	title		Honks; on vehicles with nitrous, fires the nitrous.		Buzina; nos veículos com nitro, ativa o nitro.
+INPUT_VEH_JUMP	veiculo	SETTINGS_CONTROLS_CYCLE_BUNNYHOP			title		On a bicycle, does a bunnyhop.		Na bicicleta, dá um pulo.
+INPUT_VEH_MOVE_DOWN_ONLY	veiculo				ours	Vehicle: back	Steers the vehicle back; for example, in the air during a stunt jump. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Veículo: para trás	Controla o veículo para trás; por exemplo, no ar durante um salto acrobático. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_MOVE_LEFT_ONLY	veiculo				ours	Vehicle: left	Steers the vehicle left; for example, in the air during a stunt jump. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Veículo: esquerda	Controla o veículo para a esquerda; por exemplo, no ar durante um salto acrobático. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_MOVE_LR:LEFT	veiculo				ours	Vehicle: left	Steers the vehicle left; for example, in the air during a stunt jump.	Veículo: esquerda	Controla o veículo para a esquerda; por exemplo, no ar durante um salto acrobático.
+INPUT_VEH_MOVE_LR:RIGHT	veiculo				ours	Vehicle: right	Steers the vehicle right; for example, in the air during a stunt jump.	Veículo: direita	Controla o veículo para a direita; por exemplo, no ar durante um salto acrobático.
+INPUT_VEH_MOVE_RIGHT_ONLY	veiculo				ours	Vehicle: right	Steers the vehicle right; for example, in the air during a stunt jump. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Veículo: direita	Controla o veículo para a direita; por exemplo, no ar durante um salto acrobático. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_MOVE_UD:DOWN	veiculo				ours	Vehicle: back	Steers the vehicle back; for example, in the air during a stunt jump.	Veículo: para trás	Controla o veículo para trás; por exemplo, no ar durante um salto acrobático.
+INPUT_VEH_MOVE_UD:UP	veiculo				ours	Vehicle: forward	Steers the vehicle forward; for example, in the air during a stunt jump.	Veículo: para a frente	Controla o veículo para frente; por exemplo, no ar durante um salto acrobático.
+INPUT_VEH_MOVE_UP_ONLY	veiculo				ours	Vehicle: forward	Steers the vehicle forward; for example, in the air during a stunt jump. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Veículo: para a frente	Controla o veículo para frente; por exemplo, no ar durante um salto acrobático. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_NEXT_RADIO_TRACK	veiculo				ours	Radio: next track	Skips to the next song on the radio station.	Rádio: próxima música	Pula para a próxima música da estação de rádio.
+INPUT_VEH_OAR_DRIVEN_BOAT_ACCELERATE	veiculo				ours	Paddle	Hold to paddle.	Remar	Segure para remar.
+INPUT_VEH_OAR_DRIVEN_BOAT_SPRINT	veiculo				ours	Paddle faster	Tap repeatedly to paddle faster.	Remar mais rápido	Aperte repetidamente para remar mais rápido.
+INPUT_VEH_OPEN_VEHICLE_MENU	veiculo		a5e9c5de	13990103	ours	Vehicle and radio menu	Hold to see the vehicle options: radio, controls and, on a boat, anchoring.	Menu do veículo e do rádio	Segure para ver as opções do veículo: rádio, controles e, no barco, ancorar.
+INPUT_VEH_PASSENGER_AIM	veiculo				ours	Passenger: aim	As a passenger, aims your weapon.	Passageiro: mirar	Como passageiro, mira a arma.
+INPUT_VEH_PASSENGER_ATTACK	veiculo				ours	Passenger: fire	As a passenger, fires.	Passageiro: atirar	Como passageiro, atira.
+INPUT_VEH_PLANE_AIM	aeronaves				ours	Plane: aim	Aims the plane's weapon.	Avião: mirar	Mira com a arma do avião.
+INPUT_VEH_PLANE_ATTACK	aeronaves			e9efad11	ours	Plane: smoke / fire	Hold to release smoke (e.g. crop dusting) or use the plane's weapon.	Avião: soltar fumaça/atirar	Segure para soltar fumaça (ex.: fumigar uma plantação) ou usar a arma do avião.
+INPUT_VEH_PLANE_PITCH_DOWN_ONLY	aeronaves				ours	Plane: descend (variant)	Lowers the nose to descend. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Avião: descer (variante)	Abaixa o nariz para descer. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_PLANE_PITCH_UD:DOWN	aeronaves				ours	Plane: pitch down	Tilts the plane's nose down.	Avião: inclinar o nariz para baixo	Inclina o nariz do avião para baixo.
+INPUT_VEH_PLANE_PITCH_UD:UP	aeronaves				ours	Plane: pitch up	Tilts the plane's nose up.	Avião: inclinar o nariz para cima	Inclina o nariz do avião para cima.
+INPUT_VEH_PLANE_PITCH_UP_ONLY	aeronaves				ours	Plane: take off (variant)	Raises the nose to take off. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Avião: decolar (variante)	Levanta o nariz para decolar. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_PLANE_ROLL_LEFT_ONLY	aeronaves				ours	Plane: roll left (variant)	Banks the plane's wings left. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Avião: girar para a esquerda (variante)	Inclina as asas do avião para a esquerda. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_PLANE_ROLL_LR:LEFT	aeronaves				ours	Plane: roll left	Banks the plane's wings left.	Avião: girar para a esquerda	Inclina as asas do avião para a esquerda.
+INPUT_VEH_PLANE_ROLL_LR:RIGHT	aeronaves				ours	Plane: roll right	Banks the plane's wings right.	Avião: girar para a direita	Inclina as asas do avião para a direita.
+INPUT_VEH_PLANE_ROLL_RIGHT_ONLY	aeronaves				ours	Plane: roll right (variant)	Banks the plane's wings right. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Avião: girar para a direita (variante)	Inclina as asas do avião para a direita. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_PLANE_THROTTLE_DOWN	aeronaves		12ff9821	05d9e7bc	ours	Plane: throttle down	Slows down; hold to descend gently and approach the water.	Avião: desacelerar	Desacelera; segure para descer devagar e se aproximar da água.
+INPUT_VEH_PLANE_THROTTLE_UP	aeronaves		a8533145	69774a64	ours	Plane: throttle up	Hold to accelerate (in a helicopter, to gain altitude).	Avião: acelerar	Segure para acelerar (no helicóptero, para ganhar altitude).
+INPUT_VEH_PLANE_YAW_LEFT	aeronaves		9d82f526	8929d875	ours	Plane: yaw left	Hold to use the rudder and yaw left, in the air or on water.	Avião: leme para a esquerda	Segure para usar o leme e guinar para a esquerda, no ar ou na água.
+INPUT_VEH_PLANE_YAW_RIGHT	aeronaves		762e2279	8929d875	ours	Plane: yaw right	Hold to use the rudder and yaw right, in the air or on water.	Avião: leme para a direita	Segure para usar o leme e guinar para a direita, no ar ou na água.
+INPUT_VEH_PREV_RADIO_TRACK	veiculo				ours	Radio: previous track	Goes back to the previous song on the radio station.	Rádio: música anterior	Volta para a música anterior da estação de rádio.
+INPUT_VEH_PUSHBIKE_BELL	bicicletas				ours	Bicycle: bell	Rings the bicycle bell.	Bicicleta: campainha	Toca a campainha da bicicleta.
+INPUT_VEH_PUSHBIKE_FRONT_BRAKE	bicicletas	SETTINGS_CONTROLS_CYCLE_BRAKE_FRONT			title		Brakes the bicycle's front wheel.		Freia a roda da frente da bicicleta.
+INPUT_VEH_PUSHBIKE_JUMP	bicicletas				ours	Bicycle: jump	Jumps with the bicycle.	Bicicleta: pular	Dá um pulo com a bicicleta.
+INPUT_VEH_PUSHBIKE_PEDAL	bicicletas	SETTINGS_CONTROLS_CYCLE_PEDAL		0ee9e95d	title		Hold to pedal.		Segure para pedalar.
+INPUT_VEH_PUSHBIKE_PEDAL_ALT	bicicletas			dac32e89	ours	Pedal (alternate)	Another key to pedal.	Pedalar (alternativa)	Outra tecla para pedalar.
+INPUT_VEH_PUSHBIKE_REAR_BRAKE	bicicletas	SETTINGS_CONTROLS_CYCLE_BRAKE			title		Brakes the rear wheel; when stopped, hold to reverse.		Freia a roda de trás; parado, segure para dar ré.
+INPUT_VEH_PUSHBIKE_SPRINT	bicicletas	SETTINGS_CONTROLS_CYCLE_SPRINT		0ee9e95d	title		Tap repeatedly to pedal faster.		Aperte repetidamente para pedalar mais rápido.
+INPUT_VEH_PUSHBIKE_SPRINT_ALT	bicicletas			dac32e89	ours	Bicycle sprint (alternate)	Another key to pedal faster.	Acelerar a bicicleta (alternativa)	Outra tecla para pedalar mais rápido.
+INPUT_VEH_QUICK_ABILITY_HOLD	veiculo				ours	Nitrous / Landing gear (hold)	Same nitrous/landing gear function, triggered by holding the key.	Nitro/Trem de pouso (segurar)	Mesma função do nitro/trem de pouso, ativada segurando a tecla.
+INPUT_VEH_QUICK_ABILITY_HOLD_TRIGGER	veiculo				ours	Nitrous / Landing gear (hold trigger)	Variant of nitrous/landing gear triggered by holding.	Nitro/Trem de pouso (segurar, gatilho)	Variante do nitro/trem de pouso disparada ao segurar.
+INPUT_VEH_QUICK_ABILITY_TAP	veiculo				ours	Nitrous / Landing gear	Fires the car's nitrous; on a plane, lowers or raises the landing gear.	Nitro/Trem de pouso	Ativa o nitro do carro; no avião, baixa ou levanta o trem de pouso.
+INPUT_VEH_RADIO_ON_OFF	veiculo				ours	Radio on/off	Turns the vehicle radio on or off.	Ligar/desligar o rádio	Liga ou desliga o rádio do veículo.
+INPUT_VEH_RELOAD	veiculo				ours	Vehicle: reload	Reloads the weapon used from inside the vehicle.	Veículo: recarregar	Recarrega a arma usada de dentro do veículo.
+INPUT_VEH_ROOF	veiculo				ours	Roof up/down	Raises or lowers a convertible's roof.	Abrir/fechar a capota	Abre ou fecha a capota dos conversíveis.
+INPUT_VEH_SELECT_NEXT_WEAPON	veiculo	SETTINGS_CONTROLS_VEHICLE_MENU			title		In a vehicle, switches to the next weapon (the game names this key Vehicle Menu).		No veículo, passa para a próxima arma (o jogo dá a esta tecla o nome Menu de veículo).
+INPUT_VEH_SELECT_PREV_WEAPON	veiculo				ours	Vehicle: previous weapon	In a vehicle, goes back to the previous weapon.	Veículo: arma anterior	No veículo, volta para a arma anterior.
+INPUT_VEH_SHUFFLE	veiculo				ours	Switch seat	Moves to the other seat of the vehicle.	Trocar de banco	Passa para o outro assento do veículo.
+INPUT_VEH_SLOWMO_DOWN_ONLY	veiculo				ours	Stunt camera: speed (down) (variant)	During a stunt jump, changes the cinematic camera's speed. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Câmera do salto: velocidade (baixo) (variante)	Durante um salto acrobático, muda a velocidade da câmera cinematográfica. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_SLOWMO_UD:DOWN	veiculo				ours	Stunt camera: speed (down)	During a stunt jump, changes the cinematic camera's speed.	Câmera do salto: velocidade (baixo)	Durante um salto acrobático, muda a velocidade da câmera cinematográfica.
+INPUT_VEH_SLOWMO_UD:UP	veiculo				ours	Stunt camera: speed (up)	During a stunt jump, changes the cinematic camera's speed.	Câmera do salto: velocidade (cima)	Durante um salto acrobático, muda a velocidade da câmera cinematográfica.
+INPUT_VEH_SLOWMO_UP_ONLY	veiculo				ours	Stunt camera: speed (up) (variant)	During a stunt jump, changes the cinematic camera's speed. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Câmera do salto: velocidade (cima) (variante)	Durante um salto acrobático, muda a velocidade da câmera cinematográfica. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_VEH_STUNT_UD:DOWN	veiculo				ours	Vehicle: stunt (down)	In the air, tilts the vehicle to do stunts.	Veículo: manobra (baixo)	No ar, inclina o veículo para fazer manobras.
+INPUT_VEH_STUNT_UD:UP	veiculo				ours	Vehicle: stunt (up)	In the air, tilts the vehicle to do stunts.	Veículo: manobra (cima)	No ar, inclina o veículo para fazer manobras.
+INPUT_VEH_TOGGLE_HOLSTER	veiculo				ours	Draw weapon (driving)	While driving, draws your sidearm; then fire with the vehicle fire key.	Sacar arma (dirigindo)	Dirigindo, saca a arma curta; depois atire com a tecla de atirar do veículo.
+INPUT_FOCUS_CAM	camera			e9996072	ours	Camera: focus	Turns the camera to the target or locks it on the target.	Câmera: focar	Vira a câmera para o alvo ou trava a câmera nele.
+INPUT_PARACHUTE_ATTACK	paraquedas				ours	Parachute: fire	Fires while descending by parachute.	Paraquedas: atirar	Atira enquanto desce de paraquedas.
+INPUT_PARACHUTE_BRAKE_LEFT	paraquedas		7ae1be30	590881f4	ours	Parachute: brake left	Pulls the left toggle for a tight turn; with both, descends faster.	Paraquedas: frear à esquerda	Puxa o batoque da esquerda para fazer uma curva fechada; com os dois, desce mais rápido.
+INPUT_PARACHUTE_BRAKE_RIGHT	paraquedas		03ef0fb4	590881f4	ours	Parachute: brake right	Pulls the right toggle for a tight turn; with both, descends faster.	Paraquedas: frear à direita	Puxa o batoque da direita para fazer uma curva fechada; com os dois, desce mais rápido.
+INPUT_PARACHUTE_DETACH	paraquedas		73a0f646		title		Cuts away the parachute and falls.		Solta o paraquedas e cai.
+INPUT_PARACHUTE_PITCH_DOWN_ONLY	paraquedas				ours	Parachute: pitch back (variant)	Leans your body back: forward descends faster, back slows you down. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Paraquedas: inclinar para trás (variante)	Inclina o corpo para trás: para frente desce mais rápido, para trás reduz a velocidade. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_PARACHUTE_PITCH_UD:DOWN	paraquedas				ours	Parachute: pitch back	Leans your body back: forward descends faster, back slows you down.	Paraquedas: inclinar para trás	Inclina o corpo para trás: para frente desce mais rápido, para trás reduz a velocidade.
+INPUT_PARACHUTE_PITCH_UD:UP	paraquedas				ours	Parachute: pitch forward	Leans your body forward: forward descends faster, back slows you down.	Paraquedas: inclinar para frente	Inclina o corpo para frente: para frente desce mais rápido, para trás reduz a velocidade.
+INPUT_PARACHUTE_PITCH_UP_ONLY	paraquedas				ours	Parachute: pitch forward (variant)	Leans your body forward: forward descends faster, back slows you down. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Paraquedas: inclinar para frente (variante)	Inclina o corpo para frente: para frente desce mais rápido, para trás reduz a velocidade. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_PARACHUTE_SMOKE	paraquedas			a6072524	ours	Parachute: smoke trail	Hold to leave a smoke trail.	Paraquedas: rastro de fumaça	Segure para deixar um rastro de fumaça.
+INPUT_PARACHUTE_TOGGLE_HOLSTER	paraquedas				ours	Parachute: holster	Draws or holsters your weapon while descending by parachute.	Paraquedas: sacar/guardar arma	Saca ou guarda a arma enquanto desce de paraquedas.
+INPUT_PARACHUTE_TURN_LEFT_ONLY	paraquedas				ours	Parachute: turn left (variant)	Turns the parachute left. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Paraquedas: virar para a esquerda (variante)	Vira o paraquedas para a esquerda. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_PARACHUTE_TURN_LR:LEFT	paraquedas				ours	Parachute: turn left	Turns the parachute left.	Paraquedas: virar para a esquerda	Vira o paraquedas para a esquerda.
+INPUT_PARACHUTE_TURN_LR:RIGHT	paraquedas				ours	Parachute: turn right	Turns the parachute right.	Paraquedas: virar para a direita	Vira o paraquedas para a direita.
+INPUT_PARACHUTE_TURN_RIGHT_ONLY	paraquedas				ours	Parachute: turn right (variant)	Turns the parachute right. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Paraquedas: virar para a direita (variante)	Vira o paraquedas para a direita. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_DANCE	a_pe		44aac91a		title		Hold to dance.		Segure para dançar.
+INPUT_DANCE_LOCK_STATE	a_pe				ours	Dance: lock move	Keeps the current dance move.	Dança: manter o passo	Mantém o passo de dança atual.
+INPUT_DANCE_STRAFE	a_pe				ours	Dance: strafe	While dancing, moves sideways.	Dança: mover-se de lado	Dançando, move-se para os lados.
+INPUT_DIVE	nadar	SETTINGS_CONTROLS_SWIM_DIVE			title		In water, hold to dive.		Na água, segure para mergulhar.
+INPUT_DIVE_ASCEND	nadar		02caca68		title		Underwater, hold to rise to the surface.		Debaixo d'água, segure para subir à superfície.
+INPUT_EMOTE_ACTION	gestos				ours	Perform emote	Performs the chosen emote.	Fazer o gesto	Faz o gesto escolhido.
+INPUT_EMOTE_COMM	gestos				ours	Gesture: react	Performs the chosen reaction emote.	Gesto: reação	Faz o gesto de reação escolhido.
+INPUT_EMOTE_DANCE	gestos				ours	Gesture: act	Performs the chosen action emote.	Gesto: ação	Faz o gesto de ação escolhido.
+INPUT_EMOTE_GREET	gestos				ours	Gesture: greet	Performs the chosen greeting emote.	Gesto: cumprimentar	Faz o gesto de saudação escolhido.
+INPUT_EMOTE_GROUP_LINK	gestos				ours	Group emote	Performs an emote together with other people.	Gesto em grupo	Faz um gesto junto com outras pessoas.
+INPUT_EMOTE_TAUNT	gestos				ours	Gesture: taunt	Performs the chosen taunt emote.	Gesto: provocar	Faz o gesto de provocação escolhido.
+INPUT_INTERACT_LOCKON_NEXT_TARGET	combate				ours	Interaction: next target	Moves focus to the next nearby person.	Interação: próxima pessoa	Passa o foco para a próxima pessoa por perto.
+INPUT_INTERACT_LOCKON_PREV_TARGET	combate				ours	Interaction: previous target	Moves focus back to the previous person.	Interação: pessoa anterior	Volta o foco para a pessoa anterior.
+INPUT_ITEM_INSPECT_ZOOM	a_pe				ours	Inspect item: zoom	When inspecting an item, zooms in.	Examinar item: aproximar	Ao examinar um item, aproxima a visão.
+INPUT_MINIGAME_TOUCH_SWIPE_DOWN	minijogos				ours	Minigame: swipe down	Swipe-down gesture used in minigames.	Minijogo: deslizar para baixo	Gesto de deslizar para baixo usado em minijogos.
+INPUT_MINIGAME_TOUCH_SWIPE_UP	minijogos				ours	Minigame: swipe up	Swipe-up gesture used in minigames.	Minijogo: deslizar para cima	Gesto de deslizar para cima usado em minijogos.
+INPUT_OPEN_EMOTE_WHEEL	gestos				ours	Gesture wheel	Opens the emote wheel.	Roda de gestos	Abre a roda de gestos.
+INPUT_QUICK_THROW	combate		bdb75297		title		Instantly throws the last equipped explosive or throwable.		Lança na hora o último explosivo ou item de arremesso equipado.
+INPUT_SCRIPT_LB	a_pe				ours	Mission action (LB)	Special mission and activity action bound to the controller's LB; the prompt shows when to use it.	Ação de missão (LB)	Ação especial de missões e atividades ligada ao botão LB do controle; o aviso mostra quando usar.
+INPUT_SCRIPT_LS	a_pe				ours	Mission action (left stick)	Special mission action bound to pressing the left stick; the prompt shows when to use it.	Ação de missão (analógico esquerdo)	Ação especial de missões ligada a apertar o analógico esquerdo; o aviso mostra quando usar.
+INPUT_SCRIPT_LT	a_pe			8d018ba6	ours	Mission action (LT)	Special mission action (e.g. with the RT one, lift a couch or flip a tire).	Ação de missão (LT)	Ação especial de missões (ex.: junto com a do RT, levantar um sofá ou virar um pneu).
+INPUT_SCRIPT_PAD_DOWN	a_pe				ours	Mission action (D-pad down)	Special mission action bound to D-pad down; the prompt shows when to use it.	Ação de missão (direcional baixo)	Ação especial de missões ligada ao direcional para baixo; o aviso mostra quando usar.
+INPUT_SCRIPT_PAD_LEFT	a_pe				ours	Mission action (D-pad left)	Special mission action bound to D-pad left; the prompt shows when to use it.	Ação de missão (direcional esquerda)	Ação especial de missões ligada ao direcional para a esquerda; o aviso mostra quando usar.
+INPUT_SCRIPT_PAD_RIGHT	a_pe				ours	Mission action (D-pad right)	Special mission action bound to D-pad right; the prompt shows when to use it.	Ação de missão (direcional direita)	Ação especial de missões ligada ao direcional para a direita; o aviso mostra quando usar.
+INPUT_SCRIPT_PAD_UP	a_pe				ours	Mission action (D-pad up)	Special mission action bound to D-pad up; the prompt shows when to use it.	Ação de missão (direcional cima)	Ação especial de missões ligada ao direcional para cima; o aviso mostra quando usar.
+INPUT_SCRIPT_RB	a_pe			9b1261c9	ours	Mission action (RB)	Special mission action; in the partner menu, switches character.	Ação de missão (RB)	Ação especial de missões; no menu do parceiro, troca de personagem.
+INPUT_SCRIPT_RDOWN	a_pe				ours	Mission action (A)	Special mission action (e.g. lift and flip a tire).	Ação de missão (A)	Ação especial de missões (ex.: levantar e virar um pneu).
+INPUT_SCRIPT_RIGHT_AXIS_X:LEFT	a_pe				ours	Mission action: right stick (left)	Special mission movement bound to the right stick.	Ação de missão: analógico direito (esquerda)	Movimento especial de missões ligado ao analógico direito.
+INPUT_SCRIPT_RIGHT_AXIS_X:RIGHT	a_pe				ours	Mission action: right stick (right)	Special mission movement bound to the right stick.	Ação de missão: analógico direito (direita)	Movimento especial de missões ligado ao analógico direito.
+INPUT_SCRIPT_RIGHT_AXIS_Y:DOWN	a_pe				ours	Mission action: right stick (down)	Special mission movement bound to the right stick.	Ação de missão: analógico direito (baixo)	Movimento especial de missões ligado ao analógico direito.
+INPUT_SCRIPT_RIGHT_AXIS_Y:UP	a_pe				ours	Mission action: right stick (up)	Special mission movement bound to the right stick.	Ação de missão: analógico direito (cima)	Movimento especial de missões ligado ao analógico direito.
+INPUT_SCRIPT_RLEFT	a_pe				ours	Mission action (X)	Special mission action; in the partner menu, switches to the other character.	Ação de missão (X)	Ação especial de missões; no menu do parceiro, alterna para o outro personagem.
+INPUT_SCRIPT_RRIGHT	a_pe			db02a269	ours	Mission action (B)	Special mission action; in the partner menu, hands a bag to your partner.	Ação de missão (B)	Ação especial de missões; no menu do parceiro, entrega uma bolsa para ele.
+INPUT_SCRIPT_RS	a_pe				ours	Mission action (right stick)	Special mission action bound to pressing the right stick; the prompt shows when to use it.	Ação de missão (analógico direito)	Ação especial de missões ligada a apertar o analógico direito; o aviso mostra quando usar.
+INPUT_SCRIPT_RT	a_pe			8d018ba6	ours	Mission action (RT)	Special mission action (e.g. hold to keep a safety device locked).	Ação de missão (RT)	Ação especial de missões (ex.: segurar para manter um dispositivo de segurança travado).
+INPUT_SCRIPT_RUP	a_pe			f1080f00	ours	Mission action (Y)	Special mission action; in the partner menu, regroups with or talks to your partner.	Ação de missão (Y)	Ação especial de missões; no menu do parceiro, reencontra ou fala com ele.
+INPUT_SCRIPT_SELECT	a_pe				ours	Mission action (View button)	Special mission action bound to the controller's View button; the prompt shows when to use it.	Ação de missão (botão Exibir)	Ação especial de missões ligada ao botão Exibir do controle; o aviso mostra quando usar.
+INPUT_SHOP_BOUNTY	combate				ours	Shop: payment	In a shop, makes the payment the prompt shows.	Loja: pagamento	Na loja, faz o pagamento que o aviso indicar.
+INPUT_FRONTEND_ACCEPT	menus		a581dcec		ours	Select / Accept	Confirms the chosen menu option.	Selecionar/Aceitar	Confirma a opção escolhida no menu.
+INPUT_FRONTEND_AXIS_X:LEFT	menus				ours	Menu: navigate left	In menus, moves the selection left.	Menu: navegar para a esquerda	Nos menus, move a seleção para a esquerda.
+INPUT_FRONTEND_AXIS_X:RIGHT	menus				ours	Menu: navigate right	In menus, moves the selection right.	Menu: navegar para a direita	Nos menus, move a seleção para a direita.
+INPUT_FRONTEND_AXIS_Y:DOWN	menus				ours	Menu: navigate down	In menus, moves the selection down.	Menu: navegar para baixo	Nos menus, move a seleção para baixo.
+INPUT_FRONTEND_AXIS_Y:UP	menus				ours	Menu: navigate up	In menus, moves the selection up.	Menu: navegar para cima	Nos menus, move a seleção para cima.
+INPUT_FRONTEND_CANCEL	menus		a3f053d4		ours	Back / Exit	Goes back to the previous screen or leaves the menu.	Voltar/Sair	Volta para a tela anterior ou sai do menu.
+INPUT_FRONTEND_DELETE	menus		cbd0ece1		title		In menus, deletes the chosen item (like a key on this page).		Nos menus, exclui o item escolhido (como uma tecla desta página).
+INPUT_FRONTEND_DOWN	menus				ours	Pause: down	In menus, moves down to the option below.	Pausa: baixo	Nos menus, desce para a opção de baixo.
+INPUT_FRONTEND_LB	menus				ours	Pause: tab left	In menus, goes to the tab on the left.	Pausa: aba à esquerda	Nos menus, vai para a aba da esquerda.
+INPUT_FRONTEND_LEADERBOARD	menus				ours	Leaderboard	Opens the leaderboard.	Placar	Abre o placar.
+INPUT_FRONTEND_LEFT	menus				ours	Pause: left	In menus, goes to the option on the left or lowers the value.	Pausa: esquerda	Nos menus, vai para a opção da esquerda ou diminui o valor.
+INPUT_FRONTEND_LS	menus				ours	Pause: map marker	On the pause menu map, marks a point.	Pausa: marcar no mapa	No mapa do menu de pausa, marca um ponto.
+INPUT_FRONTEND_LT	menus				ours	Pause: map zoom out	On the pause menu map, zooms out.	Pausa: afastar o mapa	No mapa do menu de pausa, afasta a visão.
+INPUT_FRONTEND_MAP_NAV_DOWN	menus				ours	Map: cursor down	On the map, moves the cursor down.	Mapa: cursor para baixo	No mapa, move o cursor para baixo.
+INPUT_FRONTEND_MAP_NAV_LEFT	menus				ours	Map: cursor left	On the map, moves the cursor left.	Mapa: cursor para a esquerda	No mapa, move o cursor para a esquerda.
+INPUT_FRONTEND_MAP_NAV_RIGHT	menus				ours	Map: cursor right	On the map, moves the cursor right.	Mapa: cursor para a direita	No mapa, move o cursor para a direita.
+INPUT_FRONTEND_MAP_NAV_UP	menus				ours	Map: cursor up	On the map, moves the cursor up.	Mapa: cursor para cima	No mapa, move o cursor para cima.
+INPUT_FRONTEND_MAP_ROTATE_LR:LEFT	menus				ours	Map: rotate left	On the map and in photo mode, rotates the view left.	Mapa: girar a visão para a esquerda	No mapa e no modo foto, gira a visão para a esquerda.
+INPUT_FRONTEND_MAP_ROTATE_LR:RIGHT	menus				ours	Map: rotate right	On the map and in photo mode, rotates the view right.	Mapa: girar a visão para a direita	No mapa e no modo foto, gira a visão para a direita.
+INPUT_FRONTEND_MAP_ROTATE_UD:DOWN	menus				ours	Map: rotate down	On the map and in photo mode, rotates the view down.	Mapa: girar a visão para baixo	No mapa e no modo foto, gira a visão para baixo.
+INPUT_FRONTEND_MAP_ROTATE_UD:UP	menus				ours	Map: rotate up	On the map and in photo mode, rotates the view up.	Mapa: girar a visão para cima	No mapa e no modo foto, gira a visão para cima.
+INPUT_FRONTEND_MAP_ZOOM	menus				ours	Pause: map zoom	On the pause menu map, zooms in.	Pausa: zoom do mapa	No mapa do menu de pausa, aproxima a visão.
+INPUT_FRONTEND_NAV_DOWN	menus				ours	Pause: navigate down	In menus, moves down to the option below.	Pausa: navegar para baixo	Nos menus, desce para a opção de baixo.
+INPUT_FRONTEND_NAV_LEFT	menus				ours	Pause: navigate left	In menus, goes to the option on the left.	Pausa: navegar para a esquerda	Nos menus, vai para a opção da esquerda.
+INPUT_FRONTEND_NAV_RIGHT	menus				ours	Pause: navigate right	In menus, goes to the option on the right.	Pausa: navegar para a direita	Nos menus, vai para a opção da direita.
+INPUT_FRONTEND_NAV_UP	menus				ours	Pause: navigate up	In menus, moves up to the option above.	Pausa: navegar para cima	Nos menus, sobe para a opção de cima.
+INPUT_FRONTEND_PAUSE	geral	SETTINGS_CONTROLS_PAUSE		8e81d5e0	title		Opens the pause menu; hold to see the map.		Abre o menu de pausa; segure para ver o mapa.
+INPUT_FRONTEND_PAUSE_ALTERNATE	menus				ours	Pause (second key)	Another key to open and close the pause menu.	Pausa (alternativa)	Outra tecla para abrir e fechar o menu de pausa.
+INPUT_FRONTEND_PHOTO_MODE	menus		343aa933		title		Opens the photo studio from the menu.		Abre o estúdio de fotos a partir do menu.
+INPUT_FRONTEND_RB	menus				ours	Pause: tab right	In menus, goes to the tab on the right.	Pausa: aba à direita	Nos menus, vai para a aba da direita.
+INPUT_FRONTEND_RDOWN	menus				ours	Pause: confirm (2)	Confirms the chosen menu option.	Pausa: confirmar (2)	Confirma a opção escolhida no menu.
+INPUT_FRONTEND_RIGHT	menus				ours	Pause: right	In menus, goes to the option on the right or raises the value.	Pausa: direita	Nos menus, vai para a opção da direita ou aumenta o valor.
+INPUT_FRONTEND_RIGHT_AXIS_X:LEFT	menus				ours	Menu: scroll left	In menus, scrolls the list or rotates the preview left.	Menu: rolar para a esquerda	Nos menus, rola a lista ou gira a prévia para a esquerda.
+INPUT_FRONTEND_RIGHT_AXIS_X:RIGHT	menus				ours	Menu: scroll right	In menus, scrolls the list or rotates the preview right.	Menu: rolar para a direita	Nos menus, rola a lista ou gira a prévia para a direita.
+INPUT_FRONTEND_RIGHT_AXIS_Y:DOWN	menus				ours	Menu: scroll down	In menus, scrolls the list or rotates the preview down.	Menu: rolar para baixo	Nos menus, rola a lista ou gira a prévia para baixo.
+INPUT_FRONTEND_RIGHT_AXIS_Y:UP	menus				ours	Menu: scroll up	In menus, scrolls the list or rotates the preview up.	Menu: rolar para cima	Nos menus, rola a lista ou gira a prévia para cima.
+INPUT_FRONTEND_RLEFT	menus				ours	Pause: default value	Restores the chosen option's default.	Pausa: valor padrão	Restaura o padrão da opção escolhida.
+INPUT_FRONTEND_RRIGHT	menus				ours	Pause: back (2)	Cancels and goes back in the menu.	Pausa: voltar (2)	Cancela e volta no menu.
+INPUT_FRONTEND_RS	menus		29da2b37		ours	Pause preview / Extra option	Extra menu option the prompt shows (e.g. pause the preview, switch account).	Pausar prévia/Opção extra	Opção extra do menu que o aviso mostrar (ex.: pausar a prévia, trocar de conta).
+INPUT_FRONTEND_RT	menus				ours	Pause: map zoom in	On the pause menu map, zooms in.	Pausa: aproximar o mapa	No mapa do menu de pausa, aproxima a visão.
+INPUT_FRONTEND_RUP	menus				ours	Pause: all defaults	Restores the defaults of every option on the page.	Pausa: tudo padrão	Restaura o padrão de todas as opções da página.
+INPUT_FRONTEND_SELECT	menus				ours	Pause: option 2	Second extra menu option the prompt shows.	Pausa: opção 2	Segunda opção extra do menu que o aviso mostrar.
+INPUT_FRONTEND_UP	menus				ours	Pause: up	In menus, moves up to the option above.	Pausa: cima	Nos menus, sobe para a opção de cima.
+INPUT_FRONTEND_X	menus				ours	Pause: default value (2)	Restores the chosen option's default (on other screens, turns on screen narration).	Pausa: valor padrão (2)	Restaura o padrão da opção escolhida (em outras telas, liga a narração da tela).
+INPUT_FRONTEND_Y	menus				ours	Pause: all defaults (2)	Restores the defaults of every option (on other screens, opens the account picker).	Pausa: tudo padrão (2)	Restaura o padrão de todas as opções (em outras telas, abre o seletor de conta).
+INPUT_FRONTEND_MAP_MOVE_LR:LEFT	menus				ours	Map: move left	On the map, moves the view left.	Mapa: mover para a esquerda	No mapa, move a visão para a esquerda.
+INPUT_FRONTEND_MAP_MOVE_LR:RIGHT	menus				ours	Map: move right	On the map, moves the view right.	Mapa: mover para a direita	No mapa, move a visão para a direita.
+INPUT_FRONTEND_MAP_MOVE_UD:DOWN	menus				ours	Map: move down	On the map, moves the view down.	Mapa: mover para baixo	No mapa, move a visão para baixo.
+INPUT_FRONTEND_MAP_MOVE_UD:UP	menus				ours	Map: move up	On the map, moves the view up.	Mapa: mover para cima	No mapa, move a visão para cima.
+INPUT_GAME_MENU_ACCEPT	menus				ours	Menu: confirm	Confirms the option; on an item, uses or buys it (e.g. put on sunglasses, buy a drink).	Menu: confirmar	Confirma a opção; num item, usa ou compra (ex.: pôr os óculos de sol, comprar uma bebida).
+INPUT_GAME_MENU_DOWN	menus				ours	Menu: down	In the menu, moves down to the option below.	Menu: baixo	No menu, desce para a opção de baixo.
+INPUT_GAME_MENU_LEFT_AXIS_X:LEFT	menus				ours	Game menu: move left	In the game menu, moves the selection left.	Menu do jogo: mover para a esquerda	No menu do jogo, move a seleção para a esquerda.
+INPUT_GAME_MENU_LEFT_AXIS_X:RIGHT	menus				ours	Game menu: move right	In the game menu, moves the selection right.	Menu do jogo: mover para a direita	No menu do jogo, move a seleção para a direita.
+INPUT_GAME_MENU_LEFT_AXIS_Y:DOWN	menus				ours	Game menu: move down	In the game menu, moves the selection down.	Menu do jogo: mover para baixo	No menu do jogo, move a seleção para baixo.
+INPUT_GAME_MENU_LEFT_AXIS_Y:UP	menus				ours	Game menu: move up	In the game menu, moves the selection up.	Menu do jogo: mover para cima	No menu do jogo, move a seleção para cima.
+INPUT_GAME_MENU_RIGHT_AXIS_X:LEFT	menus				ours	Game menu: scroll left	In the game menu, scrolls the screen left.	Menu do jogo: rolar para a esquerda	No menu do jogo, rola a tela para a esquerda.
+INPUT_GAME_MENU_RIGHT_AXIS_X:RIGHT	menus				ours	Game menu: scroll right	In the game menu, scrolls the screen right.	Menu do jogo: rolar para a direita	No menu do jogo, rola a tela para a direita.
+INPUT_GAME_MENU_RIGHT_AXIS_Y:DOWN	menus				ours	Game menu: scroll down	In the game menu, scrolls the screen down.	Menu do jogo: rolar para baixo	No menu do jogo, rola a tela para baixo.
+INPUT_GAME_MENU_RIGHT_AXIS_Y:UP	menus				ours	Game menu: scroll up	In the game menu, scrolls the screen up.	Menu do jogo: rolar para cima	No menu do jogo, rola a tela para cima.
+INPUT_GAME_MENU_TAB_LEFT	menus				ours	Menu: tab left	Goes to the previous tab or option of the menu.	Menu: aba à esquerda	Vai para a aba ou opção anterior do menu.
+INPUT_GAME_MENU_TAB_LEFT_SECONDARY	menus				ours	Menu: sub-tab left	Switches to the previous option of the second row (e.g. pick the binoculars or the metal detector).	Menu: subaba à esquerda	Troca para a opção anterior da segunda fileira (ex.: escolher o binóculo ou o detector de metal).
+INPUT_GAME_MENU_TAB_RIGHT	menus				ours	Menu: tab right	Goes to the next tab or option of the menu (e.g. Contacts on the phone).	Menu: aba à direita	Vai para a próxima aba ou opção do menu (ex.: Contatos no celular).
+INPUT_GAME_MENU_TAB_RIGHT_SECONDARY	menus				ours	Menu: sub-tab right	Switches to the next option of the second row; in clothing, zooms in.	Menu: subaba à direita	Troca para a próxima opção da segunda fileira; nas roupas, aumenta o zoom.
+INPUT_GAME_MENU_UP	menus				ours	Menu: up	In the menu, moves up to the option above; outside menus, opens the phone.	Menu: cima	No menu, sobe para a opção de cima; fora do menu, abre o celular.
+INPUT_MAP_MENU_ACCEPT	menus		e94887c2	b1f19935	ours	Map: set destination / confirm	On the map, sets the destination at the chosen point (in photo mode, saves the photo).	Mapa: definir destino/confirmar	No mapa, define o destino no ponto escolhido (no modo foto, salva a foto).
+INPUT_MAP_MENU_CANCEL	menus				ours	Map: back / exit	On the map, goes back or closes the map.	Mapa: voltar/sair	No mapa, volta ou fecha o mapa.
+INPUT_MAP_MENU_EXTRA_OPTION	menus				ours	Map: extra option	On the map, uses the extra option the prompt shows.	Mapa: opção extra	No mapa, usa a opção extra que o aviso mostrar.
+INPUT_MAP_MENU_LEFT	menus				ours	Map: back to index	On the map, goes back to the index.	Mapa: voltar ao índice	No mapa, volta para o índice.
+INPUT_MAP_MENU_LS	menus				ours	Map: recenter	On the map, centers the view on you again.	Mapa: recentralizar	No mapa, volta a centralizar a visão em você.
+INPUT_MAP_MENU_OPTION	menus				ours	Map: add marker	On the map, adds a marker at the chosen point (in photo mode, restores the default).	Mapa: adicionar marcador	No mapa, adiciona um marcador no ponto escolhido (no modo foto, restaura o padrão).
+INPUT_MAP_MENU_RIGHT	menus			0bb95912	ours	Map: open index / select	On the map, opens the index of tasks and places (or the Story tab).	Mapa: abrir o índice/selecionar	No mapa, abre o índice de tarefas e locais (ou a aba História).
+INPUT_MAP_MENU_RS	menus				ours	Map: 2D view	On the map, switches to the 2D view (in photo mode, locks to the camera).	Mapa: visualização 2D	No mapa, troca para a visualização 2D (no modo foto, fixa na câmera).
+INPUT_MAP_MENU_SELECT	menus				ours	Map: select	On the map, selects the point under the cursor.	Mapa: selecionar	No mapa, seleciona o ponto sob o cursor.
+INPUT_GAME_MENU_CANCEL	menus				ours	Menu: back	Closes the menu or goes back to the previous screen.	Menu: voltar	Fecha o menu ou volta para a tela anterior.
+INPUT_GAME_MENU_EXTRA_OPTION	menus				ours	Menu: option 2	Second extra menu option the prompt shows.	Menu: opção 2	Segunda opção extra do menu que o aviso mostrar.
+INPUT_GAME_MENU_LEFT	menus				ours	Menu: left	In the menu, goes left; hold to see the quick options.	Menu: esquerda	No menu, vai para a esquerda; segure para ver as opções rápidas.
+INPUT_GAME_MENU_LS	menus				ours	Menu: option 3	Third extra menu option the prompt shows.	Menu: opção 3	Terceira opção extra do menu que o aviso mostrar.
+INPUT_GAME_MENU_OPTION	menus				ours	Menu: option 1	Extra menu option the prompt shows (e.g. on the weapon wheel, heal yourself).	Menu: opção 1	Opção extra do menu que o aviso mostrar (ex.: na roda de armas, se curar).
+INPUT_GAME_MENU_RIGHT	menus				ours	Menu: right	In the menu, goes right.	Menu: direita	No menu, vai para a direita.
+INPUT_GAME_MENU_RS	menus				ours	Menu: option 4	Fourth extra menu option the prompt shows.	Menu: opção 4	Quarta opção extra do menu que o aviso mostrar.
+INPUT_GAME_MENU_SCROLL_BACKWARD	menus				ours	Game menu: scroll back	In the game menu, scrolls the list back.	Menu do jogo: rolar para trás	No menu do jogo, rola a lista para trás.
+INPUT_GAME_MENU_SCROLL_FORWARD	menus				ours	Game menu: scroll forward	In the game menu, scrolls the list forward.	Menu do jogo: rolar para frente	No menu do jogo, rola a lista para frente.
+INPUT_GAME_MENU_STICK_DOWN	menus				ours	Game menu: move down	In the game menu, moves the selection down.	Menu do jogo: mover para baixo	No menu do jogo, move a seleção para baixo.
+INPUT_GAME_MENU_STICK_LEFT	menus				ours	Game menu: move left	In the game menu, moves the selection left.	Menu do jogo: mover para a esquerda	No menu do jogo, move a seleção para a esquerda.
+INPUT_GAME_MENU_STICK_RIGHT	menus				ours	Game menu: move right	In the game menu, moves the selection right.	Menu do jogo: mover para a direita	No menu do jogo, move a seleção para a direita.
+INPUT_GAME_MENU_STICK_UP	menus				ours	Game menu: move up	In the game menu, moves the selection up.	Menu do jogo: mover para cima	No menu do jogo, move a seleção para cima.
+INPUT_SHOP_CHANGE_CURRENCY	menus				ours	Shop: switch currency (hold)	In a shop, hold to change the currency type.	Loja: trocar a moeda (segurar)	Na loja, segure para trocar o tipo de moeda.
+INPUT_GAME_MENU_DOWN_ALT	menus				ours	Down (alternate)	When inspecting an item, another key to move down in the menu.	Para baixo (outra tecla)	Ao examinar um item, outra tecla para descer no menu.
+INPUT_GAME_MENU_LEFT_ALT	menus				ours	Left (alternate)	When inspecting an item, another key to go left in the menu.	Esquerda (outra tecla)	Ao examinar um item, outra tecla para ir à esquerda no menu.
+INPUT_GAME_MENU_RIGHT_ALT	menus				ours	Right (alternate)	When inspecting an item, another key to go right in the menu.	Direita (outra tecla)	Ao examinar um item, outra tecla para ir à direita no menu.
+INPUT_GAME_MENU_UP_ALT	menus				ours	Up (alternate)	When inspecting an item, another key to move up in the menu.	Para cima (outra tecla)	Ao examinar um item, outra tecla para subir no menu.
+INPUT_INSPECT_LR:LEFT	menus				ours	Inspect: rotate left	When inspecting an item, rotates it left.	Examinar: girar o item para a esquerda	Ao examinar um item, gira o item para a esquerda.
+INPUT_INSPECT_LR:RIGHT	menus				ours	Inspect: rotate right	When inspecting an item, rotates it right.	Examinar: girar o item para a direita	Ao examinar um item, gira o item para a direita.
+INPUT_INSPECT_UD:DOWN	menus				ours	Inspect: rotate down	When inspecting an item, rotates it down.	Examinar: girar o item para baixo	Ao examinar um item, gira o item para baixo.
+INPUT_INSPECT_UD:UP	menus				ours	Inspect: rotate up	When inspecting an item, rotates it up.	Examinar: girar o item para cima	Ao examinar um item, gira o item para cima.
+INPUT_DOCUMENT_SCROLL:DOWN	menus				ours	Document: scroll down	Scrolls the open document down.	Documento: rolar para baixo	Rola o documento aberto para baixo.
+INPUT_DOCUMENT_SCROLL:UP	menus				ours	Document: scroll up	Scrolls the open document up.	Documento: rolar para cima	Rola o documento aberto para cima.
+INPUT_DOCUMENT_SCROLL_DOWN_ONLY	menus				ours	Document: scroll down	Scrolls the open document down. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Documento: rolar para baixo	Rola o documento aberto para baixo. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_DOCUMENT_SCROLL_UP_ONLY	menus				ours	Document: scroll up	Scrolls the open document up. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Documento: rolar para cima	Rola o documento aberto para cima. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_MINIGAME_FISHING_HOOK	minijogos				ours	Fishing: hook	Hooks the fish when you feel the bite.	Pesca: fisgar	Fisga o peixe quando sentir a mordida.
+INPUT_MINIGAME_FISHING_KEEP_FISH	minijogos				ours	Fishing: keep fish	Keeps the fish you caught.	Pesca: ficar com o peixe	Fica com o peixe pescado.
+INPUT_MINIGAME_FISHING_LEAN_LEFT	minijogos				ours	Fishing: lean left	Leans the rod left to tire the fish.	Pesca: inclinar para a esquerda	Inclina a vara para a esquerda para cansar o peixe.
+INPUT_MINIGAME_FISHING_LEAN_RIGHT	minijogos				ours	Fishing: lean right	Leans the rod right to tire the fish.	Pesca: inclinar para a direita	Inclina a vara para a direita para cansar o peixe.
+INPUT_MINIGAME_FISHING_LEFT_AXIS_X:LEFT	minijogos			deb267e6	ours	Fishing: control fish (left)	Controls the fish while it struggles.	Pesca: controlar o peixe (esquerda)	Controla o peixe enquanto ele se debate.
+INPUT_MINIGAME_FISHING_LEFT_AXIS_X:RIGHT	minijogos			deb267e6	ours	Fishing: control fish (right)	Controls the fish while it struggles.	Pesca: controlar o peixe (direita)	Controla o peixe enquanto ele se debate.
+INPUT_MINIGAME_FISHING_LEFT_AXIS_Y:DOWN	minijogos			deb267e6	ours	Fishing: control fish (down)	Controls the fish while it struggles.	Pesca: controlar o peixe (baixo)	Controla o peixe enquanto ele se debate.
+INPUT_MINIGAME_FISHING_LEFT_AXIS_Y:UP	minijogos			deb267e6	ours	Fishing: control fish (up)	Controls the fish while it struggles.	Pesca: controlar o peixe (cima)	Controla o peixe enquanto ele se debate.
+INPUT_MINIGAME_FISHING_MANUAL_REEL_IN	minijogos			0738c446	ours	Fishing: reel in	Press to attract fish; hold or tap fast to reel in a tired fish.	Pesca: recolher a linha	Aperte para atrair peixes; segure ou aperte rápido para enrolar a linha com o peixe cansado.
+INPUT_MINIGAME_FISHING_MANUAL_REEL_OUT_MODIFER	minijogos				ours	Fishing: let line out	Hold to let out line.	Pesca: soltar a linha	Segure para soltar linha.
+INPUT_MINIGAME_FISHING_QUICK_EQUIP	minijogos				ours	Fishing: quick equip	Quickly equips the fishing rod.	Pesca: equipar a vara	Equipa a vara de pesca rapidamente.
+INPUT_MINIGAME_FISHING_REEL_SPEED_AXIS	minijogos				ours	Fishing: reel speed	Changes the reel speed.	Pesca: velocidade do molinete	Muda a velocidade do molinete.
+INPUT_MINIGAME_FISHING_REEL_SPEED_DOWN	minijogos				ours	Fishing: reel slower	Lowers the reel speed.	Pesca: molinete mais lento	Diminui a velocidade do molinete.
+INPUT_MINIGAME_FISHING_REEL_SPEED_UP	minijogos				ours	Fishing: reel faster	Raises the reel speed.	Pesca: molinete mais rápido	Aumenta a velocidade do molinete.
+INPUT_MINIGAME_FISHING_RELEASE_FISH	minijogos				ours	Fishing: release fish	Releases the caught fish back into the water.	Pesca: soltar o peixe	Solta o peixe pescado de volta na água.
+INPUT_MINIGAME_FISHING_RESET_CAST	minijogos				ours	Fishing: recast	Reels in the line to cast again.	Pesca: novo arremesso	Recolhe a linha para arremessar de novo.
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_DOWN_ONLY	minijogos			d4f8c6db	ours	Fishing: pull rod (variant)	Pull to attract the fish; with a tired fish, reels in the line. Variant read by parts of the game that use only this direction: keep the same key as the main row.	Pesca: puxar a vara (variante)	Puxe para atrair o peixe; com o peixe cansado, enrola a linha. Variante usada por partes do jogo que leem só esse sentido: deixe a mesma tecla da linha principal.
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_X:LEFT	minijogos				ours	Fishing: move rod (left)	Moves the fishing rod.	Pesca: mover a vara (esquerda)	Move a vara de pesca.
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_X:RIGHT	minijogos				ours	Fishing: move rod (right)	Moves the fishing rod.	Pesca: mover a vara (direita)	Move a vara de pesca.
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y:DOWN	minijogos				ours	Fishing: move rod (down)	Moves the fishing rod.	Pesca: mover a vara (baixo)	Move a vara de pesca.
+INPUT_MINIGAME_FISHING_RIGHT_AXIS_Y:UP	minijogos				ours	Fishing: move rod (up)	Moves the fishing rod.	Pesca: mover a vara (cima)	Move a vara de pesca.

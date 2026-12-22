@@ -403,6 +403,27 @@ pub(crate) fn in_world() -> bool {
 }
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
+/// The mouse flies the aircraft from the pilot's seat (the Native K&M
+/// fork's `LARP_NATIVE_FLIGHT_MOUSE`, through its own mouse look): as of
+/// the last [`update_flight_mouse`].
+static FLIGHT_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the flight mouse is on (see [`FLIGHT_MOUSE_ACTIVE`]).
+pub fn flight_mouse_active() -> bool {
+    FLIGHT_MOUSE_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Reads the seat once (each mapper update, `crate::nativekbm`'s tick) and
+/// keeps whether the flight mouse is on: its gate on and the player in an
+/// aircraft's pilot seat. Off with Vodka's look, which keeps the gate off.
+pub fn update_flight_mouse() -> bool {
+    let on = crate::input_gates::gates().flight_mouse
+        && BASE.load(Ordering::Acquire) != 0
+        && seat() == Seat::AircraftPilot;
+    FLIGHT_MOUSE_ACTIVE.store(on, Ordering::Relaxed);
+    on
+}
+
 pub fn seat() -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);

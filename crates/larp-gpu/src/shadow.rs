@@ -308,6 +308,12 @@ const CARD_MOST: u64 = 1024 << 20;
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// For the copies' line of the card memory summary (`crate::cardmem`):
+/// [`CARD_BYTES`].
+pub(crate) fn card_bytes() -> [u64; 2] {
+    std::array::from_fn(|i| CARD_BYTES[i].load(Ordering::Relaxed))
+}
+
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// Lock-free fast-path hints for [`card_dirty`] (LarpCity #5646): avoids

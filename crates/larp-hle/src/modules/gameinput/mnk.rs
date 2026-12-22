@@ -699,7 +699,19 @@ pub(crate) fn vehicle_settings() -> Option<VehicleSettings> {
 
 /// Surgical native-action bridge settings; `None` while mouse and keyboard is off.
 pub(crate) fn native_action_settings() -> Option<NativeActionSettings> {
-    load_bindings().map(|b| b.native_actions)
+    load_bindings().map(|b| without_native_kbm(b.native_actions, crate::nativekbm::requested()))
+}
+
+/// `NativeActions` off while the Native K&M fork's keyboard+mouse device
+/// (`crate::nativekbm`) has the keys by action: both would subscribe the
+/// title's keyboard+mouse device and map the same actions (the wheel's
+/// weapons, H, G, X, Ctrl, Mouse2) twice. `bindings.ini` keeps its value;
+/// the read-only minigame and layout reads stay.
+fn without_native_kbm(mut cfg: NativeActionSettings, native_kbm: bool) -> NativeActionSettings {
+    if native_kbm {
+        cfg.enabled = false;
+    }
+    cfg
 }
 
 /// The native slots poll independently from the virtual pad. Apply the
@@ -2148,6 +2160,8 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     mutate_key("VehicleAutoCenter", &["vehicle_auto_center"], mode.as_str())
 }
 
+/// The saved `NativeActions` choice (F10). The Native K&M fork's device
+/// still turns the bridge off at run time (`without_native_kbm`).
 pub(crate) fn native_actions_enabled() -> bool {
     load_bindings().is_some_and(|b| b.native_actions.enabled)
 }
@@ -2968,12 +2982,28 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
         _ if is_mouse_button(vk) => swallowed & (1 << vk) == 0 && mouse_buttons & (1 << vk) != 0,
         _ => key_held(keys, vk),
     };
+    // The Native K&M fork's keys by action (`crate::keymap`): the title's own
+    // keyboard+mouse device has the keys and, in the world, the mouse's
+    // buttons and wheel (on the menus and the map the mouse stays
+    // `menumouse`'s: the device keeps it from the title there,
+    // `crate::kbm_bridge`). The stand-in pad presses none of them, not even
+    // the left stick's keys: the device's `W A S D` move by action (the
+    // fork's pad sent no stick for them; on the stick too they reached the
+    // mapper twice and turned the device in use to the pad for a moment).
+    // What the player holds still steers the logic below (`raw_held`: the
+    // aim for the camera's minigame lock, `RightStickMouse`); only what the
+    // pad presses (`held`) leaves them out.
+    let native_keys = crate::keymap::pad_keys_off();
+    let native_mouse = native_keys && crate::input_state::delivers_mouse();
+    let raw_held = held;
+    let held = move |vk: u8| native_pad_takes(vk, native_keys, native_mouse) && raw_held(vk);
+    let keys: &[KeyState] = if native_keys { &[] } else { keys };
 
     // Hold `RightStickMouse` (default Alt) under `NativeAim = 1` to temporarily
     // pause 1:1 camera look and steer the 360-degree Right Stick with the mouse
     // (carjacking, lockpicking, fishing; ignores Alt+Enter / Alt+Tab).
     let unlocked = USER_UNLOCKED.load(Relaxed);
-    let rs_mouse_held = ui == UiMode::None && manual_stick_held(b, unlocked, held);
+    let rs_mouse_held = ui == UiMode::None && manual_stick_held(b, unlocked, raw_held);
 
     // The title's look takes the mouse 1:1 in the world; on its menus (or when
     // unlocked with F6) the cursor is free. On the weapon wheel (`Tab`), while
@@ -2989,7 +3019,7 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     let true_cinematic = crate::vehicle::is_true_cinematic_camera_active();
     let actual_seat = if in_world { crate::vehicle::seat() } else { Seat::None };
     let context = crate::native_actions::right_stick_context(|| actual_seat);
-    let aiming = b.axes[0].iter().copied().any(&held);
+    let aiming = b.axes[0].iter().copied().any(&raw_held);
     let camera_locked = in_world && !unlocked && !radial_wheel
         && (context == StickContext::Minigame
             || (actual_seat == Seat::None && !aiming && !true_cinematic
@@ -3121,6 +3151,16 @@ pub(super) fn sample(keys: &[KeyState], taps: &mut Taps) -> Option<Sample> {
     Some(m.triggers.finish(pad, on_foot && !unlocked))
 }
 
+/// Whether the stand-in pad takes `vk` (a key, a mouse button, or a wheel
+/// notch) with the Native K&M fork's keys by action (`native_keys`) and its
+/// device's mouse (`native_mouse`): not what the title's device sends.
+fn native_pad_takes(vk: u8, native_keys: bool, native_mouse: bool) -> bool {
+    match vk {
+        WHEEL_UP | WHEEL_DOWN => !native_mouse,
+        _ if is_mouse_button(vk) => !native_mouse,
+        _ => !native_keys,
+    }
+}
 
 /// Slow walk: while `Walk` is held in on-foot gameplay, push the left stick
 /// only part way (`WalkScale`). Vehicles, aircraft, menus, minigames, the
@@ -3591,6 +3631,17 @@ fn settings_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> O
 
 /// The message handler shared by the title's window and our own.
 pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    // The Native K&M fork's input: the cursor's position, the buttons and
+    // the wheel for the title's own keyboard+mouse device
+    // (`crate::input_state`), and its keys let go when the focus goes
+    // (`crate::nativekbm`). Every message, mouse and keyboard on or not.
+    crate::input_state::note_message(hwnd, message, wparam, lparam);
+    if message == wm::WM_KILLFOCUS
+        || (message == wm::WM_ACTIVATEAPP && wparam == 0)
+        || (message == wm::WM_ACTIVATE && wparam & 0xFFFF == 0)
+    {
+        crate::nativekbm::focus_lost();
+    }
     if message == WM_MENU_CURSOR && wparam == hwnd as usize {
         sync_menu_cursor(hwnd);
         return Some(0);
@@ -3690,6 +3741,20 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                 return Some(1);
             }
             _ => {
+                // The mouse used on the menus or the map: its clicks are the
+                // stand-in pad's there, so the pad becomes the title's device
+                // in use (with the keyboard+mouse in use the title skips them).
+                if matches!(
+                    message,
+                    wm::WM_MOUSEMOVE
+                        | wm::WM_LBUTTONDOWN
+                        | wm::WM_RBUTTONDOWN
+                        | wm::WM_MBUTTONDOWN
+                        | wm::WM_XBUTTONDOWN
+                        | wm::WM_MOUSEWHEEL
+                ) {
+                    crate::lastinput::mouse_on_vodka_ui();
+                }
                 super::menumouse::window_message(ui, hwnd, message, wparam, lparam);
             }
         }
@@ -3698,7 +3763,11 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
     match message {
         wm::WM_KEYDOWN => {
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if !is_repeat && !MENU_OPEN.load(Relaxed) && !super::is_perf_key(wparam as u8) {
+            if !is_repeat
+                && !MENU_OPEN.load(Relaxed)
+                && !super::is_perf_key(wparam as u8)
+                && hotkey_ours(wparam, crate::keymap::pad_keys_off())
+            {
                 match wparam {
                     0x74 /* VK_F5 */ => {
                         let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, std::sync::atomic::Ordering::SeqCst);
@@ -3741,6 +3810,18 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
         }
     }
     None
+}
+
+/// Vodka's window hotkeys (F5 force on-foot, F6 cursor unlock, F8
+/// auto-center, `[` / `]` aim sensitivity) that still act. With the keys
+/// reaching the title's mapper by action (`crate::keymap`, the Native K&M
+/// fork's) F6 (photo mode) and `[` / `]` (a vehicle's previous weapon, the
+/// menus' right stick) are the title's own keys in the key table (the
+/// scope's zoom is on the wheel), and F5 only steers the stand-in pad's
+/// keyboard driving: those stay with the title, so no key does two things.
+/// F8 (the auto-center hook, no key of the table) stays.
+fn hotkey_ours(vk: usize, native_keys: bool) -> bool {
+    !(native_keys && matches!(vk, 0x74 /* F5 */ | 0x75 /* F6 */ | 0xDB /* [ */ | 0xDD /* ] */))
 }
 
 #[cfg(test)]
@@ -3818,6 +3899,22 @@ mod tests {
         assert_eq!(key("0x+1"), None);
         assert_eq!(key("0x"), None);
         assert!(parse_bindings("Handbrake = 0x+20\n", false).is_err());
+    }
+
+    #[test]
+    fn native_kbm_turns_native_actions_off() {
+        let on = NativeActionSettings { enabled: true, ..NativeActionSettings::default() };
+        assert!(without_native_kbm(on, false).enabled);
+        assert!(!without_native_kbm(on, true).enabled);
+    }
+
+    #[test]
+    fn native_keys_leave_the_titles_hotkeys_alone() {
+        for vk in [0x74, 0x75, 0xDB, 0xDD] {
+            assert!(hotkey_ours(vk, false));
+            assert!(!hotkey_ours(vk, true));
+        }
+        assert!(hotkey_ours(0x77, true));
     }
 
     #[test]

@@ -566,6 +566,19 @@ pub(crate) fn sweep() {
     }
 }
 
+/// For the copies' line of the card memory summary (`crate::cardmem`):
+/// bytes of copies placed and alive and of the heaps kept, in the card's
+/// memory then in the PC's. Kept past twice alive is heaps held by a few
+/// copies each, not copies.
+pub(crate) fn counts() -> [u64; 4] {
+    [
+        COUNTS.live.load(Relaxed),
+        COUNTS.kept.load(Relaxed),
+        SHARED_COUNTS.live.load(Relaxed),
+        SHARED_COUNTS.kept.load(Relaxed),
+    ]
+}
+
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
