@@ -1401,6 +1401,9 @@ pub(crate) enum Wait {
     /// (`PS_DistantWindowEmissivesDeferred`, `LARP_WINDOW_FENCE`): its
     /// culling dispatch wrote both the arguments and what the shaders read.
     WindowMask,
+    /// Before a mesh dispatch of a pipeline `LARP_MESH_DRAIN` names: the
+    /// draws and dispatches before it finish first.
+    MeshDrain,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
@@ -1422,6 +1425,8 @@ impl Wait {
     /// - Before a distant window draw: the culling's compute writes before;
     ///   the argument fetch and the shaders' reads after. ALL_SHADING holds
     ///   the compute read of the arguments by a rectangle expansion too.
+    /// - Before a drained mesh dispatch: every draw stage before, every one
+    ///   after. It names no write, as it is there for the wait alone.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// The two structure waits name the copy's own sync. vkd3d-proton turns
@@ -1448,6 +1453,7 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
             },
+            Wait::MeshDrain => Global { sync: [SYNC_DRAW, SYNC_DRAW], access: [ACCESS_COMMON, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -1462,6 +1468,7 @@ impl Wait {
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
             Wait::WindowMask => "before a distant window draw",
+            Wait::MeshDrain => "before a drained mesh dispatch",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1475,6 +1482,7 @@ impl Wait {
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
             Wait::WindowMask => stats::SITE_WINDOW_MASK,
+            Wait::MeshDrain => stats::SITE_MESH_DRAIN,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
@@ -2691,7 +2699,8 @@ pub(crate) mod stats {
     pub(crate) const SITE_STRUCTURE_COPY_BEFORE: usize = 34;
     pub(crate) const SITE_STRUCTURE_COPY_AFTER: usize = 35;
     pub(crate) const SITE_WINDOW_MASK: usize = 36;
-    const COUNTERS: usize = 37;
+    pub(crate) const SITE_MESH_DRAIN: usize = 37;
+    const COUNTERS: usize = 38;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// All entries by their four values, and buffer entries by object.
@@ -2871,7 +2880,7 @@ pub(crate) mod stats {
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before and {:.1} after copies of ray-tracing structures, {:.1} \
              before the dump's copies, {:.1} for pipeline syncs, {:.1} after a clamp, {:.1} before distant window \
-             draws; {:.1} of these between \
+             draws, {:.1} before drained mesh dispatches; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2884,6 +2893,7 @@ pub(crate) mod stats {
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
             c[SITE_WINDOW_MASK],
+            c[SITE_MESH_DRAIN],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -3707,6 +3717,34 @@ mod copy_source_layout_tests {
         assert_eq!(g.sync, [D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32, indirect_and_shaders as u32]);
         let reads = D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0;
         assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32, reads as u32]);
+    }
+
+    #[test]
+    fn mesh_drain_waits_between_draws_and_the_list_closes() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let g = Wait::MeshDrain.global();
+        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_DRAW.0 as u32; 2]);
+        assert!(g.global_takes());
+        let Some(device) = crate::rt::cpu_overhaul_tests::warp_device() else {
+            eprintln!("no WARP device: mesh drain list check skipped");
+            return;
+        };
+        // SAFETY: a list of our own on a standalone device.
+        unsafe {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+            let size = size_of_val(&options) as u32;
+            let known = device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size);
+            if known.is_err() || !options.EnhancedBarriersSupported.as_bool() {
+                eprintln!("no enhanced barriers: mesh drain list check skipped");
+                return;
+            }
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList7 =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            record(&list, &[g], &[]);
+            list.Close().unwrap();
+        }
     }
 
     #[test]

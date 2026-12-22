@@ -787,6 +787,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// Towards the next drain of `LARP_MESH_DRAIN`.
+    mesh_run: crate::meshdrain::MeshRun,
     pipeline: usize,
     /// View heap, sampler heap.
     heaps: [usize; 2],
@@ -7102,6 +7104,7 @@ impl State {
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
         let State {
+            mesh_run,
             pipeline,
             heaps,
             graphics,
@@ -7217,6 +7220,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        *mesh_run = Default::default();
         *pipeline = 0;
         *heaps = [0; 2];
         graphics.reuse();
@@ -7375,6 +7379,8 @@ impl State {
     fn begin_segment_state(&mut self, pipeline: This) {
         use crate::host::Reuse;
         let State {
+            // The host list goes on, and so does its count.
+            mesh_run: _,
             pipeline: title_pipeline,
             heaps,
             graphics,
@@ -11271,6 +11277,12 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, true).is_some();
         if ran {
+            if let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+                && let Some(count) = crate::meshdrain::count(p.stages.iter().map(|s| s.shader.hash.as_str()))
+                && self.mesh_run.drains(count)
+            {
+                crate::barriers::wait(list, crate::barriers::Wait::MeshDrain);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(not(feature = "diagnostics"))]

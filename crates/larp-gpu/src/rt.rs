@@ -10038,7 +10038,7 @@ mod prebuilt_tests {
 }
 
 #[cfg(test)]
-mod cpu_overhaul_tests {
+pub(crate) mod cpu_overhaul_tests {
     use super::{
         AcceptedBuild, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, LiveCache, PostCopyBarriers, PublishedInto,
         Recordings, SLOTS_EPOCH, Shown, SlotNow, Structure, Titles, Versions, heap_slots_mut, map, map_read,
@@ -10618,7 +10618,7 @@ mod cpu_overhaul_tests {
     }
 
     /// A standalone WARP device (none: no WARP here).
-    pub(super) fn warp_device() -> Option<ID3D12Device> {
+    pub(crate) fn warp_device() -> Option<ID3D12Device> {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Dxgi::*;
         // SAFETY: a standalone WARP device.

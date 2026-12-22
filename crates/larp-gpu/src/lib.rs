@@ -99,6 +99,7 @@ mod indirect;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+mod meshdrain;
 pub mod object;
 mod outputrate;
 pub mod overlay;
