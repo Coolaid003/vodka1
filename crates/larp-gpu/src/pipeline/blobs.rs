@@ -938,6 +938,7 @@ fn room_patience() -> Duration {
 enum WriterWait {
     Normal,
     AfterDraw,
+    Watching(Arc<super::make::Pending>),
     Held { name: String, blob: Arc<[u8]>, replace: bool },
 }
 
@@ -949,21 +950,29 @@ thread_local! {
 // block its publication for ROOM_PATIENCE. Hold just that worker's
 // existing blob across publication, then wait on the same worker before
 // it retires the job or takes another one. No extra queue or writer.
-pub(super) fn publish_before_wait(requested: bool, make: impl FnOnce()) {
-    publish(requested, make, |name, blob, replace| queue(&name, blob, replace));
+pub(super) fn publish_before_wait(p: &Arc<super::make::Pending>, requested: bool, make: impl FnOnce()) {
+    let wait = if requested { WriterWait::AfterDraw } else { WriterWait::Watching(Arc::clone(p)) };
+    publish(wait, make, |name, blob, replace| queue(&name, blob, replace));
 }
 
-fn publish(requested: bool, make: impl FnOnce(), save: impl FnOnce(String, Arc<[u8]>, bool)) {
-    if !requested {
-        return make();
-    }
+// A draw can request a speculative job while the driver is compiling it.
+// Check again when the worker is about to enter the writer queue.
+pub(super) fn draw_waiting() -> bool {
+    WRITER_WAIT.with_borrow(|wait| match wait {
+        WriterWait::AfterDraw => true,
+        WriterWait::Watching(p) => p.first_request_frame().is_some(),
+        WriterWait::Normal | WriterWait::Held { .. } => false,
+    })
+}
+
+fn publish(wait: WriterWait, make: impl FnOnce(), save: impl FnOnce(String, Arc<[u8]>, bool)) {
     struct Restore(WriterWait);
     impl Drop for Restore {
         fn drop(&mut self) {
             WRITER_WAIT.replace(std::mem::replace(&mut self.0, WriterWait::Normal));
         }
     }
-    let _restore = Restore(WRITER_WAIT.replace(WriterWait::AfterDraw));
+    let _restore = Restore(WRITER_WAIT.replace(wait));
     make();
     if let WriterWait::Held { name, blob, replace } = WRITER_WAIT.replace(WriterWait::Normal) {
         save(name, blob, replace);
@@ -976,7 +985,7 @@ fn publish(requested: bool, make: impl FnOnce(), save: impl FnOnce(String, Arc<[
 fn admit(
     gate: &ByteGate, cap: u64, patience: Duration, name: &str, blob: &Arc<[u8]>, replace: bool,
 ) -> Option<bool> {
-    let defer = !patience.is_zero() && WRITER_WAIT.with_borrow(|w| matches!(w, WriterWait::AfterDraw));
+    let defer = !patience.is_zero() && draw_waiting();
     let room = gate.acquire(blob.len() as u64, cap, if defer { Duration::ZERO } else { patience });
     if !room && defer {
         WRITER_WAIT.replace(WriterWait::Held { name: name.to_owned(), blob: Arc::clone(blob), replace });
@@ -1650,7 +1659,7 @@ mod tests {
         let saved = std::cell::Cell::new(false);
         assert!(gate.acquire(10, 12, Duration::ZERO));
         publish(
-            true,
+            WriterWait::AfterDraw,
             || {
                 // The writer cannot drain until publication in this fixture.
                 assert_eq!(admit(&gate, 12, ROOM_PATIENCE, "a", &blob, true), None);
@@ -1677,7 +1686,7 @@ mod tests {
         let gate = ByteGate::new();
         let blob: Arc<[u8]> = Arc::from([0u8; 8]);
         publish(
-            true,
+            WriterWait::AfterDraw,
             || {
                 assert_eq!(admit(&gate, 4, ROOM_PATIENCE, "a", &blob, false), Some(true));
                 assert_eq!(admit(&gate, 4, Duration::ZERO, "b", &blob, false), Some(false));
@@ -1693,17 +1702,20 @@ mod tests {
         let gate = ByteGate::new();
         let blob: Arc<[u8]> = Arc::from([0u8; 8]);
         assert!(gate.acquire(8, 8, Duration::ZERO));
+        let deferred = std::sync::atomic::AtomicBool::new(false);
         let result = std::panic::catch_unwind(|| {
             publish(
-                true,
+                WriterWait::AfterDraw,
                 || {
-                    assert_eq!(admit(&gate, 8, ROOM_PATIENCE, "a", &blob, false), None);
+                    let admission = admit(&gate, 8, Duration::from_millis(1), "a", &blob, false);
+                    deferred.store(admission.is_none(), Relaxed);
                     panic!("interrupted creation");
                 },
                 |_, _, _| unreachable!(),
             );
         });
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().downcast_ref::<&str>(), Some(&"interrupted creation"));
+        assert!(deferred.load(Relaxed));
         assert_eq!(Arc::strong_count(&blob), 1);
         assert_eq!(admit(&gate, 8, Duration::from_millis(1), "b", &blob, false), Some(false));
         gate.release(8);
