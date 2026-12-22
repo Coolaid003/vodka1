@@ -653,6 +653,8 @@ struct Lanes {
     burst_threshold: Option<usize>,
     /// Threads currently waiting on `Scheduler::finished` (`queue` full / `close_lane`).
     finished_waiters: usize,
+    #[cfg(test)]
+    pressure_scans: std::cell::Cell<usize>,
 }
 
 /// A queue's requests in the scheduler.
@@ -836,6 +838,8 @@ fn scheduler() -> Option<&'static Scheduler> {
                 busy_primaries: 0,
                 burst_threshold: None,
                 finished_waiters: 0,
+                #[cfg(test)]
+                pressure_scans: Default::default(),
             }),
             work: Condvar::new(),
             finished: Condvar::new(),
@@ -1415,6 +1419,8 @@ impl Lanes {
     // retain the original timestamp, while a running read, a status or
     // an unsubmitted batch must never inflate the waiting count.
     fn queued_pressure(&self) -> (usize, Option<Instant>, bool) {
+        #[cfg(test)]
+        self.pressure_scans.set(self.pressure_scans.get() + 1);
         let mut waiting = 0;
         let mut oldest = None;
         let mut urgent = false;
@@ -2677,6 +2683,7 @@ mod queue_tests {
             busy_primaries: 0,
             burst_threshold: burst_threshold(2, 2, 12, false),
             finished_waiters: 0,
+            pressure_scans: Default::default(),
         }
     }
 
@@ -3128,9 +3135,14 @@ mod queue_tests {
         lanes.lanes.get_mut(&2).unwrap().reads.front_mut().unwrap().2.at -= Duration::from_millis(40);
         let (waiting, legacy) = lanes.publish_pressure();
         assert_eq!(waiting, 1);
+        let scans = lanes.pressure_scans.get();
         assert!(lanes.start().is_none());
+        assert_eq!(lanes.pressure_scans.get(), scans);
         lanes.finish(&first, Ok(()));
+        assert_eq!(lanes.pressure_scans.get(), scans);
         let last = lanes.start().unwrap();
+        // A successful start must still publish the changed queue.
+        assert_eq!(lanes.pressure_scans.get(), scans + 1);
         assert_eq!(last.lane, 2);
         // start() does not set the independent starvation guard.
         assert_eq!(last.boost, if legacy { ReadBoost::Urgent } else { ReadBoost::Normal });
