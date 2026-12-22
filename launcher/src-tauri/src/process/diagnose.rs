@@ -310,6 +310,11 @@ pub(super) fn diagnose_run(
         0xC000_0005 => {
             if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0xC0000005): A game frame or shader/pipeline compile stalled for over 30s. Click Play again — compiled shaders are already saved. If it happens mid-game, close heavy background apps and check crashes.log.".into()
+            } else if game_offset == Some(0x3de5030) {
+                // The title's script interpreter reads through a null pointer at a
+                // mission step. Neither memory nor a damaged archive is shown to
+                // cause it, so the general advice below would mislead.
+                "Crash in the game's script code (0xC0000005 at +0x3de5030). This is a known crash at a mission step and does not always happen: reload the last save and try the step again. If it repeats, share crashes.log.".into()
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {

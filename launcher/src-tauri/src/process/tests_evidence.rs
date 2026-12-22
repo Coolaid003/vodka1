@@ -603,6 +603,24 @@ fn breakpoint_hints_require_the_actual_game_fault_site() {
 }
 
 #[test]
+fn script_null_read_hint_requires_its_fault_site() {
+    let diagnose = |tail: &str| diagnose_run(Kind::Play, Some(0xC000_0005_u32 as i32), None, tail);
+    let fault = "larp: unhandled exception 0xc0000005 at larp-image-test.dll+0x3de5030 (read 0x2c: nothing mapped there)";
+    let message = diagnose(fault);
+    assert!(message.contains("known crash at a mission step"), "{message}");
+    assert!(!message.contains("pagefile") && !message.contains(".rpf"), "{message}");
+    // As a caller's frame, in another module or at a longer offset it is another crash.
+    for tail in [
+        "larp: unhandled exception 0xc0000005 at larp-image-test.dll+0x1234\n  #1  larp-image-test.dll+0x3de5030".to_owned(),
+        fault.replace("larp-image-test", "other"),
+        fault.replace("+0x3de5030", "+0x3de50300"),
+    ] {
+        let message = diagnose(&tail);
+        assert!(!message.contains("mission step"), "{message}");
+    }
+}
+
+#[test]
 fn crash_record_is_scoped_to_this_process_and_launch() {
     let log = format!(
         "unix time 17, process 42\nlarp: panic on thread \"worker\": os error 1455\n\
