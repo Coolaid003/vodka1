@@ -4636,6 +4636,12 @@ mod loaded_tests {
 
     // These tests exercise the actual drain and its shared OPS queue.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        // Let each test report its own failure if a previous test panicked.
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     const KEY: [u32; 14] = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
 
     // An inert, immortal COM buffer. Only AddRef and Release are used: no
@@ -4746,7 +4752,7 @@ mod loaded_tests {
 
     #[test]
     fn sent_does_not_block_while_mips_write_lock_is_held() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (handle, first) = queued_upload();
         let next = Hosted::for_compaction_test(2);
         let last = Hosted::for_compaction_test(3);
@@ -4790,7 +4796,7 @@ mod loaded_tests {
 
     #[test]
     fn release_cancels_only_its_own_in_flight_exchange() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (old, _) = queued_upload();
         field_names(old, false);
         let (mut r, _, hosted) = fixture();
@@ -4813,7 +4819,7 @@ mod loaded_tests {
 
     #[test]
     fn sent_drain_race_never_strands_notification() {
-        let _serial = SERIAL.lock().unwrap();
+        let _serial = serial();
         let (handle, first) = queued_upload();
         let rounds = 512;
         std::thread::scope(|scope| {
@@ -4870,7 +4876,7 @@ mod loaded_tests {
 
     #[test]
     fn needed_job_is_run_by_the_drain() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         needed(&hosted);
         needed(&hosted);
@@ -4884,7 +4890,7 @@ mod loaded_tests {
 
     #[test]
     fn full_detile_queue_reclaims_claimed_jobs_in_place() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let q = WorkQueue::new(4);
         let (a, ha) = pending(upload);
         let (b, hb) = pending(upload);
@@ -4903,7 +4909,13 @@ mod loaded_tests {
         let detile = b.claim().unwrap();
         field_names(released.handle, false);
         assert_removed(&hr);
-        assert!(q.try_push_loaded(returned).is_ok());
+        if let Err((why, _)) = q.try_push_loaded(returned) {
+            // Leave no pending handles for the next drain test.
+            for job in [&a, &b, &c, &d] {
+                field_names(job.handle, false);
+            }
+            panic!("expected a reclaimed detile slot, got {why:?}");
+        }
         assert!(hb.unlanded() && take().is_empty());
         run_loaded_detile(b.handle, detile);
         assert_uploaded(b.handle, &hb);
@@ -4921,7 +4933,7 @@ mod loaded_tests {
 
     #[test]
     fn claimed_job_bounds_the_drain() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         let (resume, hold) = mpsc::channel();
         let (claimed, ready) = mpsc::channel();
@@ -4947,7 +4959,7 @@ mod loaded_tests {
 
     #[test]
     fn claimed_jobs_share_one_drain_deadline() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (first, a) = pending(upload);
         let (second, b) = pending(upload);
         let (queued, c) = pending(upload);
@@ -4975,7 +4987,7 @@ mod loaded_tests {
 
     #[test]
     fn pending_cleanup_survives_unwind_and_checks_job_identity() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         let detile = job.claim().unwrap();
         assert!(remove_pending(&hosted, &Arc::new(Landing::default())).is_none());
@@ -4991,7 +5003,7 @@ mod loaded_tests {
 
     #[test]
     fn unused_job_is_not_forced() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(upload);
         land_needed();
         assert!(take().is_empty() && hosted.unlanded());
@@ -5002,7 +5014,7 @@ mod loaded_tests {
 
     #[test]
     fn no_upload_is_never_ready() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         let (job, hosted) = pending(|_| None);
         needed(&hosted);
         land_needed();
@@ -5020,7 +5032,7 @@ mod loaded_tests {
 
     #[test]
     fn released_handle_job_is_dropped() {
-        let _guard = SERIAL.lock().unwrap();
+        let _guard = serial();
         for claimed in [false, true] {
             let (job, hosted) = pending(upload);
             needed(&hosted);
