@@ -1,4 +1,4 @@
-use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, Vram};
+use super::{Cpu, FrameGeneration, FrameWarp, Full, Lows, PerfView, Pipelines, TurnLatency, Vram};
 use crate::text::{self, Face, TextStyle};
 use crate::{Pool, Rect, Size, count};
 
@@ -83,8 +83,18 @@ impl<'a> Layout<'a> {
             if let Some(warp) = &full.frame_warp {
                 layout.warp(warp);
             }
+            if let Some(turn) = view.turn_latency {
+                layout.turn_latency(turn, 9.0);
+            }
             layout.pipelines(full.pipelines);
             layout.size.height += 14.0;
+        } else if let Some(turn) = view.turn_latency {
+            layout.turn_latency(turn, 9.0);
+            if view.frames_ms.is_empty() {
+                layout.size.height += 12.0;
+            } else {
+                layout.push(10.0, CAPTION + 38.0, Block::Graph(view));
+            }
         } else if view.frames_ms.is_empty() {
             layout.size.height += 12.0;
         } else {
@@ -168,6 +178,18 @@ impl<'a> Layout<'a> {
                 self.line(1.0, "Warp GPU time", format!("{gpu_ms:.2} ms"), false);
             }
         }
+    }
+
+    fn turn_latency(&mut self, turn: TurnLatency, gap: f32) {
+        let label = if turn.to_display || turn.ms.is_none() {
+            "Turn latency"
+        } else {
+            "Turn to GPU"
+        };
+        let value = turn
+            .ms
+            .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1} ms"));
+        self.line(gap, label, value, false);
     }
 
     fn pipelines(&mut self, p: Pipelines) {

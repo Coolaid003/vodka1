@@ -25,6 +25,9 @@ pub struct PerfView {
     /// The size rendered at and the size put out.
     pub render: Option<([u32; 2], [u32; 2])>,
     pub lows: Option<Lows>,
+    /// Mouse turn latency, while it is measured (`LARP_LATENCY=1`); shown
+    /// in both panels.
+    pub turn_latency: Option<TurnLatency>,
     /// In the compact panel only memory problems are handed over.
     pub limiter: Option<Limiter>,
     /// Everything else; `None` draws the compact panel.
@@ -45,6 +48,16 @@ pub struct FrameGeneration {
     pub backend: String,
     pub ratio: f32,
     pub fps: f32,
+}
+
+/// The mean time from a mouse report to the picture that shows its turn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurnLatency {
+    /// `None` until a turn has been measured.
+    pub ms: Option<f32>,
+    /// Measured to the display's refresh; `false`: only to the GPU's
+    /// completion (no flip statistics from the swap chain).
+    pub to_display: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -152,6 +165,72 @@ mod tests {
     }
 
     #[test]
+    fn turn_latency_adds_one_line_to_either_panel() {
+        let lines = |v: &PerfView| -> Vec<(&'static str, String)> {
+            Layout::new(v)
+                .blocks
+                .into_iter()
+                .filter_map(|(_, b)| match b {
+                    Block::Line { label, value, .. } if label.starts_with("Turn") => {
+                        Some((label, value))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut v = PerfView {
+            fps: Some(30.0),
+            frames_ms: vec![33.3; 60],
+            ..PerfView::default()
+        };
+        let plain = v.size().height;
+        assert!(lines(&v).is_empty());
+        for (turn, label, value) in [
+            (
+                TurnLatency {
+                    ms: None,
+                    to_display: true,
+                },
+                "Turn latency",
+                "-",
+            ),
+            (
+                TurnLatency {
+                    ms: None,
+                    to_display: false,
+                },
+                "Turn latency",
+                "-",
+            ),
+            (
+                TurnLatency {
+                    ms: Some(59.04),
+                    to_display: true,
+                },
+                "Turn latency",
+                "59.0 ms",
+            ),
+            (
+                TurnLatency {
+                    ms: Some(18.7),
+                    to_display: false,
+                },
+                "Turn to GPU",
+                "18.7 ms",
+            ),
+        ] {
+            v.turn_latency = Some(turn);
+            for full in [false, true] {
+                v.full = full.then(Box::default);
+                assert_eq!(lines(&v), [(label, value.to_owned())], "full: {full}");
+                check_size(&v, 1.0);
+            }
+            v.full = None;
+            assert!(v.size().height > plain);
+        }
+    }
+
+    #[test]
     fn compact_graph_ends_at_the_corners_and_joins_the_warning() {
         let mut v = PerfView {
             fps: Some(62.0), frame_ms: Some(16.1), render: Some(([1280, 720], [1920, 1080])),
@@ -215,6 +294,7 @@ mod tests {
             frame_generation: Some(FrameGeneration { backend: long.clone(), ratio: 4.0, fps: 9999.0 }),
             render: Some(([u32::MAX; 2], [u32::MAX; 2])),
             lows: Some(Lows { one_percent_ms: 0.0, tenth_percent_ms: f32::NAN, longest_ms: f32::MAX }),
+            turn_latency: Some(TurnLatency { ms: Some(f32::MAX), to_display: false }),
             limiter: Some(Limiter { headline: long.clone(), figure: None, tip: Some(long.clone()), urgent: true }),
             frames_ms: vec![5.0, 5.0, f32::MAX, 500.0, f32::NAN, -1.0, f32::INFINITY],
             full: Some(Box::new(Full {

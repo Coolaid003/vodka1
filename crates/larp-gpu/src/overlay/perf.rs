@@ -421,7 +421,7 @@ mod sampler {
     use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use larp_overlay::perf::{FrameGeneration, FrameWarp, Full, Pipelines};
+    use larp_overlay::perf::{FrameGeneration, FrameWarp, Full, Pipelines, TurnLatency};
     use larp_overlay::PerfView;
 
     use crate::overlay::{self, advisor};
@@ -701,6 +701,7 @@ mod sampler {
                 frame_generation: rate.and_then(|(fps, _)| self.generated(fg, fps)),
                 render: crate::dlss::dispatch_sizes().map(|[rw, rh, ow, oh]| ([rw, rh], [ow, oh])),
                 lows: super::frame_lows(self.minute.iter().copied()),
+                turn_latency: crate::latency::enabled().then(|| turn_latency(crate::latency::overlay_reading())),
                 limiter: diagnosis.filter(|d| full || d.is_memory()).and_then(|d| d.limiter()),
                 full: full.then(|| Box::new(self.full())),
             }
@@ -733,6 +734,19 @@ mod sampler {
     fn pipelines([made, loaded, making, waiting]: [u64; 4]) -> Pipelines {
         // Waiting includes the pipelines being made.
         Pipelines { ready: made + loaded, making, queued: waiting.saturating_sub(making) }
+    }
+
+    fn turn_latency(reading: Option<crate::latency::Reading>) -> TurnLatency {
+        match reading {
+            Some(r) if r.us > 0 => TurnLatency {
+                ms: Some(r.us as f32 / 1000.0),
+                to_display: r.flip,
+            },
+            _ => TurnLatency {
+                ms: None,
+                to_display: true,
+            },
+        }
     }
 
     fn frame_warp(fw: crate::framewarp::OverlayStats) -> FrameWarp {
@@ -954,6 +968,45 @@ mod sampler {
         fn pipeline_queue_excludes_work_already_in_progress() {
             assert_eq!(pipelines([4, 10, 2, 42]), Pipelines { ready: 14, making: 2, queued: 40 });
             assert_eq!(pipelines([0, 0, 2, 1]).queued, 0);
+        }
+
+        #[test]
+        fn turn_latency_shows_a_reading_or_a_dash() {
+            use crate::latency::Reading;
+            assert_eq!(
+                turn_latency(None),
+                TurnLatency {
+                    ms: None,
+                    to_display: true
+                }
+            );
+            assert_eq!(
+                turn_latency(Some(Reading { us: 0, flip: false })),
+                TurnLatency {
+                    ms: None,
+                    to_display: true
+                }
+            );
+            assert_eq!(
+                turn_latency(Some(Reading {
+                    us: 59_000,
+                    flip: true
+                })),
+                TurnLatency {
+                    ms: Some(59.0),
+                    to_display: true
+                }
+            );
+            assert_eq!(
+                turn_latency(Some(Reading {
+                    us: 18_700,
+                    flip: false
+                })),
+                TurnLatency {
+                    ms: Some(18.7),
+                    to_display: false
+                }
+            );
         }
 
         #[test]

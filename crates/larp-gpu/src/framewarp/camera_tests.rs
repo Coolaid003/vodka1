@@ -198,7 +198,7 @@ fn pitch_off_keeps_newer_view_pitch_and_mouse_priority() {
             tracker.consumed = c;
             tracker.consumed.stick_ts = 0;
         }
-        tracker.push_mouse(NOW, 10, -10);
+        tracker.push_mouse(NOW, 10, -10, 1);
         tracker.predict(&view, c, NOW, 0, false)
     };
     let pure = mouse(Some("1"), false);
@@ -542,7 +542,7 @@ fn mouse_delay_cutoff_and_reset_clear_mouse_rate_history() {
     t.consumed = c;
     // All reports arrive between 92 ms and 104 ms, strictly inside a 20 ms delay at now=106 ms (cutoff=86 ms).
     for step in 1..=4u64 {
-        t.push_mouse(92_000_000 + step * 3_000_000, (step * 10) as i64, 0);
+        t.push_mouse(92_000_000 + step * 3_000_000, (step * 10) as i64, 0, 0);
     }
     let delayed = t.predict(&v0, c, 106_000_000, 20_000_000, false);
     assert_eq!(delayed.raw, [0.0; 2], "undelayed mouse_rate bypassed delay: {:?}", delayed.raw);
@@ -604,7 +604,7 @@ fn mouse_pan() -> (PoseTracker, View, ConsumedInput) {
     }
     let v0 = test_view([0.0; 3], 0.0, 0.0);
     for ts in 1..=25u64 {
-        t.push_mouse(ts * 4_000_000, ts as i64, 0);
+        t.push_mouse(ts * 4_000_000, ts as i64, 0, 0);
     }
     let prev = ConsumedInput { first: true, frame_ns: 70_000_000, mouse_ts: 70_000_000, mouse_x: 17, ..Default::default() };
     t.predict(&v0, prev, prev.frame_ns, 0, false);
@@ -619,7 +619,7 @@ fn mouse_pan() -> (PoseTracker, View, ConsumedInput) {
 fn a_slow_mouse_pan_leads_by_its_rate_and_a_flick_by_its_counts() {
     // Slow: one count arrived since the snapshot. Its rate is the lead.
     let (mut t, view, c) = mouse_pan();
-    t.push_mouse(104_000_000, 26, 0);
+    t.push_mouse(104_000_000, 26, 0, 0);
     let slow = t.predict(&view, c, 106_000_000, 0, false);
     let rate = t.mouse_yaw.weighted_scale() * 16.0 / 0.064;
     assert!(slow.trusted && !slow.calibrating);
@@ -627,14 +627,14 @@ fn a_slow_mouse_pan_leads_by_its_rate_and_a_flick_by_its_counts() {
 
     // A flick: forty counts since the snapshot are the turn itself.
     let (mut t, view, c) = mouse_pan();
-    t.push_mouse(104_000_000, 65, 0);
+    t.push_mouse(104_000_000, 65, 0, 0);
     let flick = t.predict(&view, c, 106_000_000, 0, false);
     let exact = t.mouse_yaw.weighted_scale() * 40.0;
     assert!((flick.raw[0] - exact).abs() < 1e-9, "{} vs {exact}", flick.raw[0]);
 
     // Stopped: no report for 20 ms, one count left. Nothing is predicted.
     let (mut t, view, c) = mouse_pan();
-    t.push_mouse(101_000_000, 26, 0);
+    t.push_mouse(101_000_000, 26, 0, 0);
     let stopped = t.predict(&view, c, 121_000_000, 0, false);
     assert_eq!(stopped.raw, [0.0; 2]);
 }
@@ -648,7 +648,7 @@ fn an_uncalibrated_mouse_reports_calibrating_only_once_it_moved() {
     let c1 = ConsumedInput { frame_ns: 30_000_000, ..c0 };
     let idle = t.predict(&v, c1, 31_000_000, 0, false);
     assert!(!idle.trusted && !idle.calibrating);
-    t.push_mouse(32_000_000, 3, 0);
+    t.push_mouse(32_000_000, 3, 0, 0);
     let c2 = ConsumedInput { frame_ns: 50_000_000, ..c0 };
     let moved = t.predict(&v, c2, 51_000_000, 0, false);
     assert!(!moved.trusted && moved.calibrating);

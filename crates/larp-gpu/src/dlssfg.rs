@@ -804,6 +804,7 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    crate::latency::dispatched(title_list);
     let Some(epoch) = capture_epoch() else { return };
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
@@ -954,6 +955,7 @@ fn discard_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize) {
 /// A discarded recording never reaches submitted(). Its pointer can be
 /// reused for a list with no upscale at all, including a recycled back list.
 pub(crate) fn discard_recording(list: This) {
+    crate::latency::discard_recording(list);
     if PENDING_ANY.load(Relaxed) {
         let mut pending = held(&PENDING);
         let before = pending.len();
@@ -977,6 +979,7 @@ fn record_pending<T>(pending: &mut Vec<(usize, Option<T>)>, key: usize, inputs: 
 /// on the card's queue now, or held by their queue and run by the next
 /// present at the latest (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
+    crate::latency::submitted(lists);
     if !PENDING_ANY.load(Relaxed) {
         return;
     }
@@ -1114,9 +1117,9 @@ pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> 
 /// Warped HUDless texture produced inside `streamline_frame` when Frame Warp is
 /// active alongside DLSS FG / MFG-Unlocker, consumed immediately by `host::present`
 /// so Streamline's `HUDLessColor` tag and the swapchain backbuffer stay identical.
-static SL_WARPED: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
+static SL_WARPED: Mutex<Option<(ID3D12Resource, u64)>> = Mutex::new(None);
 
-pub(crate) fn take_streamline_warped() -> Option<ID3D12Resource> {
+pub(crate) fn take_streamline_warped() -> Option<(ID3D12Resource, u64)> {
     held(&SL_WARPED).take()
 }
 
@@ -1440,6 +1443,8 @@ struct Presenting {
     anew: bool,
     failures: u32,
     kept_failures: u32,
+    /// Mouse report sequence pending for the next `Shown::Kept` present.
+    pending_report: u64,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1475,6 +1480,7 @@ impl Presenting {
             anew: true,
             failures: 0,
             kept_failures: 0,
+            pending_report: 0,
         })
     }
 
@@ -1617,6 +1623,8 @@ impl Presenting {
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let lat = crate::latency::enabled();
+        let submitted_us = if lat { crate::latency::now_us() } else { 0 };
         let ran = self.run_if(host, |list| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1669,6 +1677,24 @@ impl Presenting {
         let returned = Instant::now();
         crate::reflex::present_call_end(reflex_frame);
         crate::host::presented(hr);
+        if lat {
+            let first = matches!(shown, Shown::Kept);
+            let game_report = if first {
+                std::mem::take(&mut self.pending_report)
+            } else {
+                0
+            };
+            crate::latency::on_present(
+                &self.swap_chain,
+                hr.0 == 0,
+                first,
+                game_report,
+                0,
+                submitted_us,
+                0,
+                0,
+            );
+        }
         ATTEMPTS.fetch_add(1, Relaxed);
         if hr.0 == 0 && matches!(shown, Shown::Generated(_)) {
             GENERATED_PRESENTED.fetch_add(1, Relaxed);
@@ -2249,12 +2275,22 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
+        p.pending_report = if crate::latency::enabled() {
+            crate::latency::take_submitted_report()
+        } else {
+            0
+        };
         return p.real_only(host, "generation failed");
     }
     RESERVED_EACH.store(each, Relaxed);
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.pending_report = if crate::latency::enabled() {
+        crate::latency::take_submitted_report()
+    } else {
+        0
+    };
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     debug_assert_eq!(each, 1);
@@ -2590,7 +2626,7 @@ fn streamline_frame(
     let stretch = size != window;
     let has_ui_plane = !over.is_empty();
     let mut tagged = false;
-    let mut warped_for_present: Option<ID3D12Resource> = None;
+    let mut warped_for_present: Option<(ID3D12Resource, u64)> = None;
     let path = crate::framewarp::generation_path(has_ui_plane, p.field_refused);
     if crate::framewarp::active() {
         // Say why no warp is recorded under DLSS-G; a recorded one says its own.
@@ -2669,7 +2705,7 @@ fn streamline_frame(
                     list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
                     crate::barriers::record_textures(list, &unread);
                     if fw_src.is_some() {
-                        warped_for_present = Some(kept.clone());
+                        warped_for_present = Some((kept.clone(), work.report));
                     }
                 }
             }
