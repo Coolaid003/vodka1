@@ -241,12 +241,106 @@ impl Pass {
     }
 }
 
+/// The part of the swap-chain buffer whose aspect matches the full-monitor
+/// client area. The rest is cleared to black on every present.
+pub(crate) fn aspect_viewport_for(buf: [u32; 2], client: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if buf.contains(&0) || client.contains(&0) {
+        return None;
+    }
+    let buf_ar = buf[0] as f32 / buf[1] as f32;
+    let client_ar = client[0] as f32 / client[1] as f32;
+    if (client_ar - buf_ar).abs() / buf_ar <= 0.01 {
+        return None;
+    }
+    let (bw, bh) = (buf[0] as f32, buf[1] as f32);
+    let (x, y, w, h) = if client_ar < buf_ar {
+        let h = bh * (client_ar / buf_ar);
+        (0.0, (bh - h) * 0.5, bw, h)
+    } else {
+        let w = bw * (buf_ar / client_ar);
+        ((bw - w) * 0.5, 0.0, w, bh)
+    };
+    Some(D3D12_VIEWPORT { TopLeftX: x, TopLeftY: y, Width: w, Height: h, MinDepth: 0.0, MaxDepth: 1.0 })
+}
+
+/// Where a picture of `picture` pixels sits in a back buffer of `buffer`
+/// pixels shown in the monitor's `client` area, in buffer pixels. A buffer
+/// of the picture's own size keeps [`aspect_viewport_for`]. Otherwise the
+/// buffer is the monitor's client area (see [`buffer_size_for`]): the
+/// picture keeps its aspect, is drawn at its own size where it fits and is
+/// centred; the rest stays black. `None` when the picture's aspect matches
+/// the client area: the whole buffer.
+pub(crate) fn picture_viewport_for(picture: [u32; 2], buffer: [u32; 2], client: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if picture == buffer {
+        return aspect_viewport_for(buffer, client);
+    }
+    if picture.contains(&0) || buffer.contains(&0) || client.contains(&0) {
+        return None;
+    }
+    let (pw, ph) = (picture[0] as f32, picture[1] as f32);
+    let (bw, bh) = (buffer[0] as f32, buffer[1] as f32);
+    let picture_ar = pw / ph;
+    let client_ar = client[0] as f32 / client[1] as f32;
+    if (client_ar - picture_ar).abs() / picture_ar <= 0.01 {
+        return None;
+    }
+    let scale = (bw / pw).min(bh / ph);
+    let (w, h) = (pw * scale, ph * scale);
+    Some(D3D12_VIEWPORT {
+        TopLeftX: (bw - w) * 0.5,
+        TopLeftY: (bh - h) * 0.5,
+        Width: w,
+        Height: h,
+        MinDepth: 0.0,
+        MaxDepth: 1.0,
+    })
+}
+
+/// [`picture_viewport_for`] with the client area the shown window has now.
+pub(crate) fn picture_viewport(picture: [u32; 2], buffer: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    crate::host::shown_client_size().and_then(|client| picture_viewport_for(picture, buffer, client))
+}
+
+/// The back buffer's size for a `picture`: the monitor's client area when
+/// it differs in aspect from the picture (full-monitor letterbox, where the
+/// DXGI stretch would otherwise scale the buffer), else the picture's size.
+pub(crate) fn buffer_size_for(picture: [u32; 2], client: Option<[u32; 2]>) -> [u32; 2] {
+    client.filter(|client| aspect_viewport_for(picture, *client).is_some()).unwrap_or(picture)
+}
+
+/// The size of a texture or swap-chain buffer.
+fn resource_size(resource: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: a live resource.
+    let desc = unsafe { resource.GetDesc() };
+    [desc.Width as u32, desc.Height]
+}
+
+/// Maps a point of the monitor's `client` area to the picture's UV. `picture`
+/// is the title's picture size and `buffer` the back buffer's size.
+pub(crate) fn client_to_picture_uv(point: [f32; 2], client: [u32; 2], picture: [u32; 2], buffer: [u32; 2]) -> [f32; 2] {
+    let Some(vp) = picture_viewport_for(picture, buffer, client) else {
+        return [
+            (point[0] / client[0].max(1) as f32).clamp(0.0, 1.0),
+            (point[1] / client[1].max(1) as f32).clamp(0.0, 1.0),
+        ];
+    };
+    let scale_x = client[0] as f32 / buffer[0] as f32;
+    let scale_y = client[1] as f32 / buffer[1] as f32;
+    let left = vp.TopLeftX * scale_x;
+    let top = vp.TopLeftY * scale_y;
+    let width = vp.Width * scale_x;
+    let height = vp.Height * scale_y;
+    [((point[0] - left) / width).clamp(0.0, 1.0), ((point[1] - top) / height).clamp(0.0, 1.0)]
+}
+
 /// Records into `list`, a list of the layer's own, the draw of `plane`
-/// over all of `back`: `back` a render target of `size` and `format`,
-/// `plane` readable by pixel shaders and viewed as `viewed`; blended over
-/// what `back` holds (`blend`) or in place of it. The draw sets the list's
-/// descriptor heap, root signature, pipeline, target, viewport, scissor
-/// and topology and puts none of them back. False if nothing was drawn.
+/// over the picture's rectangle of `back` (all of `back` when the picture
+/// fills it): `back` a render target of its own size and `format`, `size`
+/// the picture's size, `plane` readable by pixel shaders and viewed as
+/// `viewed`; blended over what `back` holds (`blend`) or in place of it.
+/// The draw sets the list's descriptor heap, root signature, pipeline,
+/// target, viewport, scissor and topology and puts none of them back.
+/// False if nothing was drawn.
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -256,6 +350,36 @@ pub(crate) fn record(
     plane: &ID3D12Resource,
     viewed: DXGI_FORMAT,
     blend: bool,
+) -> bool {
+    let buffer = resource_size(back);
+    record_to_viewport(
+        host,
+        list,
+        host.rtv(0, Some(back), None),
+        buffer,
+        format,
+        plane,
+        viewed,
+        blend,
+        picture_viewport(size, buffer),
+    )
+}
+
+/// [`record`] with the draw's target and viewport given: `size` is the
+/// target's size (the scissor), `viewport` the rectangle drawn into, `None`
+/// for all of it. A draw over a viewport clears the target first (unless
+/// blended), so the bars stay black.
+#[allow(clippy::too_many_arguments)]
+fn record_to_viewport(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    plane: &ID3D12Resource,
+    viewed: DXGI_FORMAT,
+    blend: bool,
+    viewport: Option<D3D12_VIEWPORT>,
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
@@ -270,7 +394,6 @@ pub(crate) fn record(
     };
     let cpu = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
     let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
-    let target = host.rtv(0, Some(back), None);
     // SAFETY: an open list; a slot of our heap; live resources and objects
     // (the pass's own live as long as the process).
     unsafe {
@@ -285,17 +408,84 @@ pub(crate) fn record(
         let constants = [crate::hdr::paper_white().to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         list.OMSetRenderTargets(1, Some(&target), false, None);
-        list.RSSetViewports(&[D3D12_VIEWPORT {
+        let should_clear = viewport.is_some();
+        let viewport = viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
             Height: size[1] as f32,
             MinDepth: 0.0,
             MaxDepth: 1.0,
-        }]);
+        });
+        if !blend && should_clear {
+            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+        }
+        list.RSSetViewports(&[viewport]);
         list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
         list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
         list.DrawInstanced(3, 1, 0, 0);
     }
     true
+}
+
+#[cfg(test)]
+mod aspect_tests {
+    use super::{aspect_viewport_for, buffer_size_for, client_to_picture_uv, picture_viewport_for};
+
+    #[test]
+    fn full_monitor_buffer_is_the_monitor_when_the_picture_aspect_differs() {
+        let monitor = [3440, 1440];
+        assert_eq!(buffer_size_for([2560, 1440], Some(monitor)), monitor);
+        assert_eq!(buffer_size_for([3440, 1440], Some(monitor)), [3440, 1440]);
+        assert_eq!(buffer_size_for([2560, 1440], None), [2560, 1440]);
+        assert_eq!(buffer_size_for([2560, 1440], Some([2560, 1440])), [2560, 1440]);
+    }
+
+    #[test]
+    fn picture_is_drawn_at_its_size_and_centred_in_a_monitor_buffer() {
+        assert!(picture_viewport_for([3440, 1440], [3440, 1440], [3440, 1440]).is_none());
+        let vp = picture_viewport_for([2560, 1440], [3440, 1440], [3440, 1440]).unwrap();
+        assert_eq!((vp.TopLeftX, vp.TopLeftY), (440.0, 0.0));
+        assert_eq!((vp.Width, vp.Height), (2560.0, 1440.0));
+        // A picture of another aspect in the same monitor is still centred.
+        let pillar = picture_viewport_for([1280, 720], [3440, 1440], [3440, 1440]).unwrap();
+        assert_eq!((pillar.Width, pillar.Height), (2560.0, 1440.0));
+        assert_eq!(pillar.TopLeftX, 440.0);
+    }
+
+    #[test]
+    fn aspect_viewport_matches_the_monitor_and_ignores_one_percent_differences() {
+        assert!(aspect_viewport_for([2560, 1440], [2560, 1440]).is_none());
+        assert!(aspect_viewport_for([2560, 1440], [2560, 1450]).is_none());
+        assert!(aspect_viewport_for([100, 100], [101, 100]).is_none());
+        let pillar = aspect_viewport_for([2560, 1600], [2560, 1440]).unwrap();
+        assert_eq!((pillar.TopLeftX, pillar.TopLeftY), (128.0, 0.0));
+        assert_eq!((pillar.Width, pillar.Height), (2304.0, 1600.0));
+        let letterbox = aspect_viewport_for([2560, 1440], [2560, 1600]).unwrap();
+        assert_eq!((letterbox.TopLeftX, letterbox.TopLeftY), (0.0, 72.0));
+        assert_eq!((letterbox.Width, letterbox.Height), (2560.0, 1296.0));
+    }
+
+    #[test]
+    fn client_mouse_points_map_through_the_picture_and_clamp_in_bars() {
+        let buffer = [2560, 1600];
+        let client = [2560, 1440];
+        assert_eq!(client_to_picture_uv([128.0, 0.0], client, buffer, buffer), [0.0, 0.0]);
+        assert_eq!(client_to_picture_uv([2432.0, 1440.0], client, buffer, buffer), [1.0, 1.0]);
+        assert_eq!(client_to_picture_uv([0.0, 720.0], client, buffer, buffer), [0.0, 0.5]);
+        assert_eq!(client_to_picture_uv([2560.0, 720.0], client, buffer, buffer), [1.0, 0.5]);
+    }
+
+    #[test]
+    fn monitor_buffer_mouse_points_map_to_the_centred_picture() {
+        let client = [3440, 1440];
+        let picture = [2560, 1440];
+        // The picture covers x 440..3000 of the monitor.
+        assert_eq!(client_to_picture_uv([440.0, 720.0], client, picture, client), [0.0, 0.5]);
+        assert_eq!(client_to_picture_uv([1720.0, 720.0], client, picture, client), [0.5, 0.5]);
+        assert_eq!(client_to_picture_uv([3000.0, 0.0], client, picture, client), [1.0, 0.0]);
+        // Bars clamp to the picture's edges.
+        assert_eq!(client_to_picture_uv([100.0, 720.0], client, picture, client), [0.0, 0.5]);
+        assert_eq!(client_to_picture_uv([3400.0, 720.0], client, picture, client), [1.0, 0.5]);
+    }
 }

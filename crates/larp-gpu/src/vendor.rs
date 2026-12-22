@@ -1245,6 +1245,7 @@ mod tests {
             ),
             ("host.rs", "rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,"),
             ("host.rs", "&& !on_wine()"),
+            ("host.rs", "!window_fit && !stretch && !on_wine()"),
             ("host.rs", "pub(crate) fn cached_wine() -> Option<bool> {"),
             ("host.rs", "pub(crate) fn on_wine() -> bool {"),
             (

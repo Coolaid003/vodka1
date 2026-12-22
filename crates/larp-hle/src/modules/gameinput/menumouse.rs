@@ -281,10 +281,6 @@ fn client(hwnd: *mut std::ffi::c_void) -> Option<(i32, i32)> {
         .then_some((rect.right, rect.bottom))
 }
 
-fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
-    [(x as f32 / size.0 as f32).clamp(0.0, 1.0), (y as f32 / size.1 as f32).clamp(0.0, 1.0)]
-}
-
 /// The messages the menus do not take while the title is held for its
 /// pipelines (`larp_gpu::pipeline::holding_input`): a press or a wheel turn
 /// then would queue a pulse, or leave a button held, that presses the title's
@@ -311,7 +307,8 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     }
     let at = ((lparam & 0xffff) as u16 as i16 as i32, ((lparam >> 16) & 0xffff) as u16 as i16 as i32);
     let size = client(hwnd);
-    let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
+    // The client area is the monitor in full-monitor letterbox: the point maps to the picture.
+    let norm = size.map_or_else(cursor_norm, |s| larp_gpu::map_client_point([at.0, at.1], [s.0 as u32, s.1 as u32]));
     let place = |norm: [f32; 2]| {
         let moved = cursor_norm() != norm;
         CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);

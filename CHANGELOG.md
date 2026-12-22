@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Keep borderless windows full-monitor when the output aspect differs: bars are cleared in the back buffer and mouse input maps through the picture. Window-fit stays for DLSS-G and XeSS frame generation, Wine, `LARP_BORDERLESS_STRETCH` and `LARP_BORDERLESS_FIT=window`.
+
 ## 0.8.1 - Launcher startup crash fix with mod proxies and native Ultrawide Auto resolution
 
 **Upgrade from v0.8.0.** Keep your shader cache. Zero shader or runtime changes (all 25,904 verified programs and existing driver pipelines stay 100% warm).

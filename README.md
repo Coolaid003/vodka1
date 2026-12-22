@@ -152,6 +152,8 @@ Turn on **Ultrawide** in **Settings → Display** (or set `LARP_ULTRAWIDE=1`) to
 
 **Ultrawide and 16:10 monitors** — Choose **3440×1440** or a 16:10 size under **Resolution**, or set `LARP_RESOLUTION` to a preset such as `3440x1440`. These presets use VI-Ultrawide’s resolution, aspect ratio and UI fixes automatically, even with the Ultrawide toggle off. They ignore `uw-options.ini`. To return to a standard mode, turn off Ultrawide and choose Default or a 16:9 resolution.
 
+**Borderless on a monitor of another aspect.** A borderless window covers its whole monitor and the picture is drawn centred in it, with black bars, when the picture and the monitor differ in aspect. Mouse input maps through the picture. Frame generation with DLSS-G or XeSS, Wine and `LARP_BORDERLESS_STRETCH` keep the window fitted to the picture instead. Set `LARP_BORDERLESS_FIT=window` to keep that fitted window everywhere.
+
 ### Mouse and keyboard
 
 Use **F10 → Controls** for aim sensitivity, driving, **Extra PC keys** and **Button icons**. Open **F10 → Key bindings** to remap an action. Select its key, then press a new key or mouse button. Esc cancels and Delete clears the binding.

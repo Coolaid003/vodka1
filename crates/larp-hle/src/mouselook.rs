@@ -514,8 +514,10 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
         if GetClientRect(hwnd, &mut rect) == 0 {
             return;
         }
-        let mut tl = POINT { x: rect.left, y: rect.top };
-        let mut br = POINT { x: rect.right, y: rect.bottom };
+        // The picture's rectangle of the client area: the whole of it unless the monitor letterboxes.
+        let bounds = larp_gpu::picture_client_bounds([rect.right.max(0) as u32, rect.bottom.max(0) as u32]);
+        let mut tl = POINT { x: bounds[0], y: bounds[1] };
+        let mut br = POINT { x: bounds[2], y: bounds[3] };
         if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 || br.x - tl.x <= 4 || br.y - tl.y <= 4 {
             return;
         }

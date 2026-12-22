@@ -388,6 +388,13 @@ fn wanted() -> (Generator, u32) {
     }
 }
 
+/// Whether the frame generation in this run needs the back buffer to be the picture's size: DLSS-G
+/// through Streamline and XeSS (no picture-rectangle interface in this port). FSR frame generation
+/// draws its picture into the buffer's rectangle and is not among them.
+pub(crate) fn needs_window_fit() -> bool {
+    crate::xefg::on() || matches!(wanted(), (Generator::Dlss, count) if count != 0)
+}
+
 /// Whether DLSS Frame Generation through Streamline is currently requested.
 pub(crate) fn dlss_wanted() -> bool {
     dlss_wanted_count() != 0
@@ -1573,8 +1580,10 @@ impl Presenting {
         };
         let Ok(back) = back else { return Show::NotSubmitted };
         let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size;
+        // Copied where the picture is the window's size and has no bars; otherwise drawn into the
+        // picture's rectangle of the window (centred in full-monitor letterbox, the rest black).
+        let picture = [pictures.made_for.0, pictures.made_for.1];
+        let whole = picture == size && crate::planes::picture_viewport(picture, size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run_if(host, |list| {
@@ -1597,10 +1606,10 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, picture, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        crate::planes::record(host, list, &back, picture, format, plane, *viewed, true);
                     }
                 }
                 if crate::overlay::shown() {

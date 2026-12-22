@@ -2182,8 +2182,10 @@ fn recenter(hwnd: HWND, centered: bool) -> Option<[i32; 2]> {
         if wm::GetClientRect(hwnd, &mut rect) == 0 || rect.right <= 0 || rect.bottom <= 0 {
             return None;
         }
-        let mut top_left = POINT { x: 0, y: 0 };
-        let mut bottom_right = POINT { x: rect.right, y: rect.bottom };
+        // The picture's rectangle of the client area (the whole of it unless the monitor letterboxes).
+        let bounds = larp_gpu::picture_client_bounds([rect.right as u32, rect.bottom as u32]);
+        let mut top_left = POINT { x: bounds[0], y: bounds[1] };
+        let mut bottom_right = POINT { x: bounds[2], y: bounds[3] };
         if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut top_left) == 0
             || windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut bottom_right) == 0
             || wm::GetCursorPos(&mut cursor) == 0
@@ -2994,11 +2996,12 @@ pub(super) fn refresh_cursor() {
             || wm::WindowFromPoint(point) != hwnd
             || windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point) == 0
             || wm::GetClientRect(hwnd, &mut rect) == 0
-            || point.x < 0
-            || point.y < 0
-            || point.x >= rect.right
-            || point.y >= rect.bottom
         {
+            PAD_CURSOR_HIDDEN.store(false, Relaxed);
+            return;
+        }
+        let bounds = larp_gpu::picture_client_bounds([rect.right.max(0) as u32, rect.bottom.max(0) as u32]);
+        if point.x < bounds[0] || point.y < bounds[1] || point.x >= bounds[2] || point.y >= bounds[3] {
             PAD_CURSOR_HIDDEN.store(false, Relaxed);
             return;
         }

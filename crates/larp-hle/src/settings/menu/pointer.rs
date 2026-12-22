@@ -173,8 +173,10 @@ pub(crate) fn foreground() -> Option<HWND> {
     }
 }
 
+/// The client point as the picture's UV: the picture is the whole client area unless the monitor
+/// letterboxes it (`larp_gpu::map_client_point`).
 fn normalize(point: POINT, rect: RECT) -> [f32; 2] {
-    [point.x as f32 / rect.right as f32, point.y as f32 / rect.bottom as f32]
+    larp_gpu::map_client_point([point.x, point.y], [rect.right as u32, rect.bottom as u32])
 }
 
 fn client(hwnd: HWND) -> Option<RECT> {
