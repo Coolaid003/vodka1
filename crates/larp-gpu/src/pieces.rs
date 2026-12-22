@@ -618,10 +618,14 @@ impl State {
             let spaces = state.buffers.iter().filter_map(|(&slot, b)| Some((slot, b.space.as_ref()?, false)));
             pick_place(spaces, n, now)
         };
-        let backed = back_place(self, preferred, original, |state, slot, first| {
+        let report = crate::sparse::TileRefusal::report;
+        let backed = back_place(self, preferred, original, report, |state, slot, first, refusal| {
             let b = state.buffers.get_mut(&slot)?;
             let span = match &b.sparse {
-                Some(sparse) => Some(sparse.span(u64::from(first) * UNIT, len)?),
+                Some(sparse) => {
+                    let offset = u64::from(first) * UNIT;
+                    Some(sparse.span_with(offset, len, |miss| *refusal = Some(miss))?)
+                }
                 None => None,
             };
             b.space.as_mut()?.take(first, n);
@@ -884,18 +888,27 @@ fn pick_place<'a>(
 
 /// An empty chunk can still be mapped. If the far edge needs unavailable
 /// tiles, the original winner may be backed already. Try it at most once.
-fn back_place<S, T>(
+/// A retry still serves the same piece. Only report a tile miss once,
+/// after exhausting both placements.
+fn back_place<S, T, E>(
     state: &mut S,
     preferred: (u32, u32),
     original: impl FnOnce(&S) -> Option<(u32, u32)>,
-    mut back: impl FnMut(&mut S, u32, u32) -> Option<T>,
+    report: impl FnOnce(E),
+    mut back: impl FnMut(&mut S, u32, u32, &mut Option<E>) -> Option<T>,
 ) -> Option<(u32, u32, T)> {
-    let (slot, first) = preferred;
-    if let Some(span) = back(state, slot, first) {
-        return Some((slot, first, span));
+    let mut refusal = None;
+    let mut attempt = |state: &mut S, (slot, first)| {
+        back(state, slot, first, &mut refusal).map(|span| (slot, first, span))
+    };
+    let result = attempt(state, preferred).or_else(|| {
+        let place = original(state).filter(|&place| place != preferred)?;
+        attempt(state, place)
+    });
+    if result.is_none() && let Some(miss) = refusal {
+        report(miss);
     }
-    let (slot, first) = original(state).filter(|&place| place != preferred)?;
-    back(state, slot, first).map(|span| (slot, first, span))
+    result
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
@@ -1866,15 +1879,19 @@ mod tests {
         let original = |s: &Space| pick_place([(0, s, false)].into_iter(), n, 100);
         for idle in [false, true] {
             let mut tried = Vec::new();
-            let backed = back_place(&mut s, preferred, original, |s, slot, first| {
+            let mut reports = Vec::new();
+            let report = |miss| reports.push(miss);
+            let backed = back_place(&mut s, preferred, original, report, |s, slot, first, refusal| {
                 tried.push((slot, first));
                 if !idle || first != 0 {
+                    *refusal = Some(first);
                     return None;
                 }
                 s.take(first, n);
                 Some(7)
             });
             assert_eq!(tried, [(0, 4 * u), (0, 0)]);
+            assert_eq!(reports, if idle { vec![] } else { vec![0] });
             assert_eq!(backed, idle.then_some((0, 0, 7)));
             assert_eq!(s.chunk_used[4], 0);
             assert_eq!(s.chunk_used[0], if idle { u } else { 0 });
@@ -1882,13 +1899,14 @@ mod tests {
         }
 
         let mut calls = 0;
-        let failed = back_place(&mut calls, (0, 0), |_| Some((0, 0)), |calls, _, _| {
+        let silent = |_: ()| panic!("no tile refusal");
+        let failed = back_place(&mut calls, (0, 0), |_| Some((0, 0)), silent, |calls, _, _, _| {
             *calls += 1;
             None::<()>
         });
         assert_eq!(failed, None);
         assert_eq!(calls, 1);
-        assert_eq!(back_place(&mut (), preferred, |_| unreachable!(), |_, _, _| Some(8)), Some((0, 4 * u, 8)));
+        assert_eq!(back_place(&mut (), preferred, |_| unreachable!(), silent, |_, _, _, _| Some(8)), Some((0, 4 * u, 8)));
     }
 
     #[test]

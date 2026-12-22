@@ -320,6 +320,26 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
     Some(((at / chunk) as u32, ((end - 1) / chunk) as u32))
 }
 
+/// A tile miss can be recoverable when geometry has a second placement.
+/// Count and warn only if the request ultimately has to be refused.
+pub(crate) struct TileRefusal {
+    class: Class,
+    chunk: u64,
+}
+
+impl TileRefusal {
+    pub(crate) fn report(self) {
+        REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                bytes = self.chunk,
+                "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, counted)"
+            );
+        });
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
@@ -380,6 +400,17 @@ impl Sparse {
     /// where a piece cannot be had: nothing is taken. `None` too for bytes past its end (not
     /// reached: its users' ranges lie in it).
     pub(crate) fn span(self: &Arc<Self>, at: u64, len: u64) -> Option<Span> {
+        self.span_with(at, len, TileRefusal::report)
+    }
+
+    /// Like span, but let the caller defer reporting a tile refusal until
+    /// all eligible placements have failed. Other failures stay silent.
+    pub(crate) fn span_with(
+        self: &Arc<Self>,
+        at: u64,
+        len: u64,
+        refused: impl FnOnce(TileRefusal),
+    ) -> Option<Span> {
         let (first, last) = span_chunks(self.width, self.chunk, at, len)?;
         let host = crate::host::host()?;
         let mut r = registry();
@@ -401,15 +432,7 @@ impl Sparse {
                     if c > first {
                         release(&mut r, self.id, first, c - 1);
                     }
-                    REFUSED[self.class as usize].fetch_add(1, Ordering::Relaxed);
-                    static SAID: std::sync::Once = std::sync::Once::new();
-                    SAID.call_once(|| {
-                        tracing::warn!(
-                            bytes = self.chunk,
-                            "no heap memory for a chunk of a reserved buffer: what would use it is refused (said once, \
-                             counted)"
-                        );
-                    });
+                    refused(TileRefusal { class: self.class, chunk: self.chunk });
                     return None;
                 }
             }
