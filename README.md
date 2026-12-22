@@ -165,7 +165,7 @@ An explicit **Resolution** (or `LARP_RESOLUTION`, for example `3440x1440`) takes
 
 For native display sizing and custom FOV or HUD settings, set **Resolution** to **Auto** and enable **Ultrawide options (uw-options.ini)** (or set `LARP_ULTRAWIDE=1` without an explicit resolution). The first launch with this option enabled creates `ultrawide\uw-options.ini` beside `vodka.exe`. Set `res_x` and `res_y` there to override the detected size, or adjust `fov_scale`, `hud_scale` and `disable_upscaling`. The option is off by default.
 
-**Borderless on a monitor of another aspect.** A borderless window covers its whole monitor and the picture is drawn centred in it, with black bars, when the picture and the monitor differ in aspect. Mouse input maps through the picture. Frame generation with DLSS-G or XeSS, Wine and `LARP_BORDERLESS_STRETCH` keep the window fitted to the picture instead. Set `LARP_BORDERLESS_FIT=window` to keep that fitted window everywhere.
+**Borderless on a monitor of another aspect.** A borderless window covers its whole monitor and the picture is drawn centred in it, with black bars, when the picture and the monitor differ in aspect. Mouse input maps through the picture. DLSS Frame Generation, Wine and `LARP_BORDERLESS_STRETCH` keep the window fitted to the picture instead. Set `LARP_BORDERLESS_FIT=window` to keep that fitted window everywhere.
 
 ### Mouse and keyboard
 

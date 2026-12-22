@@ -34,6 +34,7 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RES_BACKBUFFER: u32 = 4;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
@@ -603,7 +604,9 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
 const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
-/// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
+/// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, the `size` at `base`) and
+/// constants. `letterboxed`: the picture covers only that rectangle of the back buffer. Intel's swap chain then
+/// generates inside it and copies the rest, the bars and what is drawn over them.
 /// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
 ///
 /// Returns the depth and motion vector copies tagged: the caller holds them on the list until it has run. Intel's
@@ -616,7 +619,8 @@ pub(crate) fn tag(
     list: &ID3D12GraphicsCommandList,
     hudless: &ID3D12Resource,
     hudless_state: D3D12_RESOURCE_STATES,
-    size: [u32; 2],
+    (base, size): ([u32; 2], [u32; 2]),
+    letterboxed: bool,
 ) -> Option<[ID3D12Resource; 2]> {
     let mut running = held();
     let r = running.as_mut()?;
@@ -646,10 +650,10 @@ pub(crate) fn tag(
         set_enabled(api, r, false);
         return None;
     }
-    let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+    let tag = |kind: u32, res: &ID3D12Resource, base: [u32; 2], size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
         validity: RV_ONLY_NOW,
-        base: [0, 0],
+        base,
         size,
         resource: res.as_raw(),
         incoming_state: state.0,
@@ -668,12 +672,16 @@ pub(crate) fn tag(
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
     // kept by the next frame's dispatch only after this present).
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, [0, 0], input.vectors_size, rest));
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, [0, 0], input.vectors_size, rest));
         }
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, base, size, hudless_state));
+        }
+        if code == SUCCESS && letterboxed {
+            // Only the rectangle is read of this one.
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_BACKBUFFER, hudless, base, size, hudless_state));
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);

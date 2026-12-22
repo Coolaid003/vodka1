@@ -396,10 +396,10 @@ fn wanted() -> (Generator, u32) {
 }
 
 /// Whether the frame generation in this run needs the back buffer to be the picture's size: DLSS-G
-/// through Streamline and XeSS (no picture-rectangle interface in this port). FSR frame generation
-/// draws its picture into the buffer's rectangle and is not among them.
+/// through Streamline (no picture-rectangle interface in this port). FSR draws its picture into the
+/// buffer's rectangle and XeSS is told the rectangle ([`crate::xefg::tag`]).
 pub(crate) fn needs_window_fit() -> bool {
-    crate::xefg::on() || matches!(wanted(), (Generator::Dlss, count) if count != 0)
+    !crate::xefg::presents() && matches!(wanted(), (Generator::Dlss, count) if count != 0)
 }
 
 /// Whether DLSS Frame Generation through Streamline is currently requested.

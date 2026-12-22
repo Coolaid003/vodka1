@@ -338,6 +338,14 @@ pub(crate) fn picture_viewport(picture: [u32; 2], buffer: [u32; 2]) -> Option<D3
     crate::host::shown_client_size().and_then(|client| picture_viewport_for(picture, buffer, client))
 }
 
+/// The picture's rectangle in a back buffer of `buffer` pixels as whole pixels, position and size.
+pub(crate) fn picture_area(viewport: Option<D3D12_VIEWPORT>, buffer: [u32; 2]) -> ([u32; 2], [u32; 2]) {
+    let Some(vp) = viewport else { return ([0, 0], buffer) };
+    let base = [vp.TopLeftX.round() as u32, vp.TopLeftY.round() as u32];
+    let size = [vp.Width.round() as u32, vp.Height.round() as u32];
+    (base, [size[0].min(buffer[0].saturating_sub(base[0])), size[1].min(buffer[1].saturating_sub(base[1]))])
+}
+
 /// The back buffer's size for a `picture`: the monitor's client area when
 /// it differs in aspect from the picture (full-monitor letterbox, where the
 /// DXGI stretch would otherwise scale the buffer), else the picture's size.
@@ -527,7 +535,19 @@ fn color_filter_and_overlay_shader_compiles() {
 mod tests;
 #[cfg(test)]
 mod aspect_tests {
-    use super::{aspect_viewport_for, buffer_size_for, client_to_picture_uv, picture_viewport_for};
+    use super::{aspect_viewport_for, buffer_size_for, client_to_picture_uv, picture_area, picture_viewport_for};
+
+    #[test]
+    fn picture_area_is_the_drawn_rectangle_and_stays_in_the_buffer() {
+        let area = |picture, buffer| picture_area(picture_viewport_for(picture, buffer, buffer), buffer);
+        assert_eq!(area([2560, 1440], [3440, 1440]), ([440, 0], [2560, 1440]));
+        assert_eq!(area([1920, 1200], [2560, 1440]), ([128, 0], [2304, 1440]));
+        assert_eq!(area([2560, 1440], [2560, 1440]), ([0, 0], [2560, 1440]));
+        for width in 1000..1100 {
+            let (base, size) = area([width, 700], [1921, 1081]);
+            assert!(base[0] + size[0] <= 1921 && base[1] + size[1] <= 1081);
+        }
+    }
 
     #[test]
     fn full_monitor_buffer_is_the_monitor_when_the_picture_aspect_differs() {

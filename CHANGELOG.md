@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Keep borderless windows full-monitor when the output aspect differs: bars are cleared in the back buffer and mouse input maps through the picture. Window-fit stays for DLSS-G and XeSS frame generation, Wine, `LARP_BORDERLESS_STRETCH` and `LARP_BORDERLESS_FIT=window`.
+- Keep borderless windows full-monitor when the output aspect differs: bars are cleared in the back buffer and mouse input maps through the picture. Window-fit stays for DLSS-G, Wine, `LARP_BORDERLESS_STRETCH` and `LARP_BORDERLESS_FIT=window`.
 
 ## 0.9.0 - Smooth frame pacing, streaming improvements, live DLSS 5 controls and lighting fixes
 

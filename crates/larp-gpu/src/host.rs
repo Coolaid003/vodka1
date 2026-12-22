@@ -22461,7 +22461,7 @@ impl Host {
         // The scene plane sets the presentation size. Overlay planes, including
         // the Series S 4K UI, are sampled at that size when composed.
         let size = [desc.Width as u32, desc.Height];
-        // Frame generation that needs the whole buffer (DLSS-G, XeSS) takes the window-fit path:
+        // Frame generation that needs the whole buffer (DLSS-G) takes the window-fit path:
         // the fallback is requested once and the buffer stays the picture's size from then on.
         if crate::dlssfg::needs_window_fit() && full_monitor_now() {
             request_window_fit("frame generation needs the picture to fill the buffer");
@@ -22670,8 +22670,8 @@ impl Host {
             if let Some(ref w) = sl_warped {
                 copy.hold(Box::new(w.clone()));
             }
-            if xefg {
-                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, size) {
+            if xefg && !letterbox {
+                if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, ([0, 0], size), false) {
                     copy.hold(Box::new(inputs));
                 }
             }
@@ -22702,6 +22702,13 @@ impl Host {
                             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_COPY_SOURCE,
                         )]);
+                    }
+                    if xefg {
+                        // The picture as drawn, before the interface: XeSS wants it in the size it is shown.
+                        let area = crate::planes::picture_area(crate::planes::picture_viewport(size, buffer), buffer);
+                        if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, area, true) {
+                            copy.hold(Box::new(inputs));
+                        }
                     }
                 }
                 for plane in &over {
