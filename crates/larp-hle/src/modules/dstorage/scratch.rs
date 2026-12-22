@@ -74,6 +74,9 @@ impl Scratch {
             // already cover the request. Leave the smaller one for a nested
             // stage. Reuse interrupts the conflict streak like an ordinary hit.
             if pool.idle[other].len() >= len {
+                // Reused bytes may belong to a previous request. Reads must
+                // fill the slice or fail. Both inflate paths truncate to the
+                // number of bytes written before exposing the output.
                 pool.idle.swap(index, other);
                 return std::mem::take(&mut pool.idle[index]);
             }
