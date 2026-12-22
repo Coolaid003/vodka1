@@ -1425,8 +1425,12 @@ impl Wait {
     /// - Before a distant window draw: the culling's compute writes before;
     ///   the argument fetch and the shaders' reads after. ALL_SHADING holds
     ///   the compute read of the arguments by a rectangle expansion too.
-    /// - Before a drained mesh dispatch: every draw stage before, every one
-    ///   after. It names no write, as it is there for the wait alone.
+    /// - Before a drained mesh dispatch: the stages before the rasterizer
+    ///   (the mesh stage is of these) and the pixel stage, before and after.
+    ///   With the pixel stage alone after it, a driver may let the next mesh
+    ///   waves start. A write after a write has to wait whatever a driver
+    ///   makes of reads, and names no target whose caches would be written
+    ///   back.
     /// - Before the dump's copies: anything before; the copies after.
     ///
     /// The two structure waits name the copy's own sync. vkd3d-proton turns
@@ -1453,7 +1457,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_ALL_SHADING],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
             },
-            Wait::MeshDrain => Global { sync: [SYNC_DRAW, SYNC_DRAW], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::MeshDrain => Global {
+                sync: [SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING; 2],
+                access: [ACCESS_UNORDERED_ACCESS; 2],
+            },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
@@ -3723,7 +3730,9 @@ mod copy_source_layout_tests {
     fn mesh_drain_waits_between_draws_and_the_list_closes() {
         use windows::Win32::Graphics::Direct3D12::*;
         let g = Wait::MeshDrain.global();
-        assert_eq!(g.sync, [D3D12_BARRIER_SYNC_DRAW.0 as u32; 2]);
+        let stages = D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+        assert_eq!(g.sync, [stages.0 as u32; 2]);
+        assert_eq!(g.access, [D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 as u32; 2]);
         assert!(g.global_takes());
         let Some(device) = crate::rt::cpu_overhaul_tests::warp_device() else {
             eprintln!("no WARP device: mesh drain list check skipped");

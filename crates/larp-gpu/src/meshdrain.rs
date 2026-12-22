@@ -1,7 +1,11 @@
 //! `LARP_MESH_DRAIN`: a limit on how many mesh dispatches of chosen shaders
 //! run together, for a driver that hangs in one mesh program. The geometry
 //! stays, which `LARP_SKIP_PIPELINES` takes away. Off unless set, and in no
-//! shader or pipeline key.
+//! shader or pipeline key. The switch, its barrier and how indirect executions
+//! count are BoogieWoogie23's (skuza-oss/vodka#3683).
+//!
+//! An indirect execution counts as the most dispatches it may run. No barrier
+//! can go inside one, so its own run together whatever the count says.
 
 use std::sync::OnceLock;
 
@@ -12,27 +16,37 @@ use std::sync::OnceLock;
 pub(crate) struct MeshRun(u32);
 
 impl MeshRun {
-    /// Whether the next dispatch, of a pipeline that may have `count` at
-    /// once, waits for the draws before it.
-    pub(crate) fn drains(&mut self, count: u32) -> bool {
-        let drains = self.0 == 0;
-        self.0 = if drains { count } else { self.0.min(count) } - 1;
-        drains
+    /// Whether the next `records` dispatches (at least one), of a pipeline
+    /// that may have `count` at once, wait for the draws before them.
+    pub(crate) fn drains(&mut self, count: u32, records: u32) -> bool {
+        let records = records.max(1);
+        let left = self.0.min(count).checked_sub(records);
+        self.0 = left.unwrap_or(count.saturating_sub(records));
+        left.is_none()
     }
 }
 
-/// How many mesh dispatches of a pipeline with these shader `hashes` may run
-/// together. `None`: any number.
-pub(crate) fn count<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<u32> {
+fn chosen() -> &'static [(String, u32)] {
     static CHOSEN: OnceLock<Vec<(String, u32)>> = OnceLock::new();
-    let chosen = CHOSEN.get_or_init(|| {
+    CHOSEN.get_or_init(|| {
         let chosen = parse(&std::env::var("LARP_MESH_DRAIN").unwrap_or_default());
         if !chosen.is_empty() {
             tracing::info!(?chosen, "mesh dispatches: drained by shader (LARP_MESH_DRAIN)");
         }
         chosen
-    });
-    find(chosen, hashes)
+    })
+}
+
+/// Whether any shader is chosen.
+#[inline]
+pub(crate) fn on() -> bool {
+    !chosen().is_empty()
+}
+
+/// How many mesh dispatches of a pipeline with these shader `hashes` may run
+/// together. `None`: any number.
+pub(crate) fn count<'a>(hashes: impl Iterator<Item = &'a str>) -> Option<u32> {
+    find(chosen(), hashes)
 }
 
 /// Shader hashes as printed in the pipeline diagnostics, each with its count
@@ -64,9 +78,6 @@ fn parse(value: &str) -> Vec<(String, u32)> {
 
 /// The smallest count of any of the pipeline's shaders.
 fn find<'a>(chosen: &[(String, u32)], hashes: impl Iterator<Item = &'a str>) -> Option<u32> {
-    if chosen.is_empty() {
-        return None;
-    }
     hashes
         .flat_map(|hash| chosen.iter().filter(move |(of, _)| of == hash))
         .map(|&(_, count)| count)
@@ -95,10 +106,23 @@ mod tests {
     #[test]
     fn a_run_drains_first_and_then_after_each_count() {
         let mut run = MeshRun::default();
-        let drained: Vec<bool> = (0..7).map(|_| run.drains(3)).collect();
+        let drained: Vec<bool> = (0..7).map(|_| run.drains(3, 1)).collect();
         assert_eq!(drained, [true, false, false, true, false, false, true]);
         // A pipeline with a smaller count shortens the run under way.
         let mut run = MeshRun::default();
-        assert_eq!([8, 1, 1, 8].map(|n| run.drains(n)), [true, false, true, true]);
+        assert_eq!([8, 1, 1, 8].map(|n| run.drains(n, 1)), [true, false, true, true]);
+    }
+
+    #[test]
+    fn an_indirect_execution_counts_as_the_most_it_may_run() {
+        let mut run = MeshRun::default();
+        // Three and four fit in eight, two more do not.
+        assert_eq!([3, 4, 2, 6, 1].map(|n| run.drains(8, n)), [true, false, true, false, true]);
+        // More than the count, all in one: drained before and after.
+        let mut run = MeshRun::default();
+        assert_eq!([64, 1, 7, 1].map(|n| run.drains(8, n)), [true, true, false, true]);
+        // One that may run none is still one.
+        let mut run = MeshRun::default();
+        assert_eq!([0, 0].map(|n| run.drains(1, n)), [true, true]);
     }
 }

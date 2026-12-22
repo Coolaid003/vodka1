@@ -11258,6 +11258,16 @@ impl State {
         out
     }
 
+    /// Right before at most `records` mesh dispatches of `p`: the wait
+    /// `LARP_MESH_DRAIN` asks for, if one is due.
+    fn drain_mesh(&mut self, list: &HostList, p: &crate::pipeline::host::HostPipeline, records: u32) {
+        if let Some(count) = crate::meshdrain::count(p.stages.iter().map(|s| s.shader.hash.as_str()))
+            && self.mesh_run.drains(count, records)
+        {
+            crate::barriers::wait(list, crate::barriers::Wait::MeshDrain);
+        }
+    }
+
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -11277,11 +11287,10 @@ impl State {
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, true).is_some();
         if ran {
-            if let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
-                && let Some(count) = crate::meshdrain::count(p.stages.iter().map(|s| s.shader.hash.as_str()))
-                && self.mesh_run.drains(count)
+            if crate::meshdrain::on()
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
             {
-                crate::barriers::wait(list, crate::barriers::Wait::MeshDrain);
+                self.drain_mesh(list, p, 1);
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("mesh {x}"), false));
@@ -16075,6 +16084,9 @@ impl State {
             self.rect_indirect_cache = None;
         } else if hoist {
             self.clamp_run = run;
+        }
+        if exec_kind == MESH && crate::meshdrain::on() {
+            self.drain_mesh(list, p, max);
         }
         list.note_gpu_work();
         #[cfg(feature = "diagnostics")]
