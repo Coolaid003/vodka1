@@ -22929,7 +22929,10 @@ impl Host {
                 tracing::warn!(error = %e, "window: could not disable Alt+Enter on the swap chain parent");
             }
             // SWAPCHAIN_SIZE is the picture's size: `present` stores it, since the buffer may differ.
-            SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            if SHOWN_IN.swap(hwnd.0 as usize, Ordering::AcqRel) != hwnd.0 as usize {
+                // Another window: it has not been fitted yet.
+                FULL_MONITOR_CLIENT.store(0, Ordering::Release);
+            }
             // Apply startup window mode asynchronously via PostMessageW to the
             // window thread so we never deadlock the Win32 message loop from
             // the render thread. Defaults to borderless fullscreen unless
@@ -24548,6 +24551,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
     if shown != 0 && hwnd as usize == shown && matches!(message, WM_ACTIVATE | WM_SIZE) {
         CHECK_FULLSCREEN.store(true, Ordering::Relaxed);
     }
+    if message == WM_SIZE && hwnd as usize == shown && FULL_MONITOR_CLIENT.load(Ordering::Relaxed) != 0 {
+        store_full_monitor(HWND(hwnd), true);
+    }
     if message == WM_APP_BORDERLESS && hwnd as usize == shown {
         if wparam == REFIT {
             refit_borderless(HWND(hwnd));
@@ -24703,8 +24709,6 @@ struct Windowed {
     topmost: bool,
     /// Fitted inside its monitor with the black backdrop behind it.
     letterboxed: bool,
-    /// Covers the monitor and the swap chain letterboxes the picture inside it.
-    full_monitor: bool,
     /// The monitor it was fitted to (`HMONITOR` as a number).
     monitor: isize,
 }
@@ -24718,6 +24722,10 @@ static SWAPCHAIN_SIZE: AtomicU64 = AtomicU64::new(0);
 /// Set once frame generation that needs the whole buffer is requested: borderless windows are
 /// fitted to the picture (the upstream window-fit) for the rest of the session.
 static FRAME_GENERATION_FALLBACK: AtomicBool = AtomicBool::new(false);
+/// The shown window's client area `(width << 32) | height` while it covers its monitor and the swap
+/// chain letterboxes the picture in it, else 0. Written on the window's thread
+/// ([`store_full_monitor`]), so presents and mouse moves read it without a lock or a window query.
+static FULL_MONITOR_CLIENT: AtomicU64 = AtomicU64::new(0);
 /// Full-monitor black backdrop window behind a letterboxed borderless game window.
 static BACKDROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -24779,32 +24787,32 @@ fn letterbox_allowed() -> bool {
 
 /// The shown window covers its monitor and its swap chain letterboxes the picture in it now.
 fn full_monitor_now() -> bool {
-    if !letterbox_allowed() || FRAME_GENERATION_FALLBACK.load(Ordering::Acquire) {
-        return false;
-    }
-    let shown = SHOWN_IN.load(Ordering::Acquire);
-    shown != 0
-        && WINDOWED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|w| w.hwnd == shown && w.full_monitor)
+    shown_client_size().is_some()
 }
 
 /// The client area of the shown window in full-monitor letterbox mode: the swap chain's buffer size.
 /// `None` otherwise.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
+    let packed = FULL_MONITOR_CLIENT.load(Ordering::Acquire);
+    (packed != 0 && !FRAME_GENERATION_FALLBACK.load(Ordering::Acquire))
+        .then_some([(packed >> 32) as u32, packed as u32])
+}
+
+/// Stores the client area of `hwnd` for [`shown_client_size`], or nothing when it does not cover its
+/// monitor. A minimized window has no area: the last one is kept. On the window's thread.
+fn store_full_monitor(hwnd: HWND, full_monitor: bool) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-    if !full_monitor_now() {
-        return None;
+    if !full_monitor {
+        FULL_MONITOR_CLIENT.store(0, Ordering::Release);
+        return;
     }
-    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    let _dpi = PerMonitorDpiAwareness::enter();
     let mut client = RECT::default();
-    // SAFETY: querying the live presentation window's client rectangle.
-    unsafe { GetClientRect(hwnd, &mut client).ok()? };
-    let size = [(client.right - client.left) as u32, (client.bottom - client.top) as u32];
-    (!size.contains(&0)).then_some(size)
+    // SAFETY: a plain query of our caller's window.
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_ok() && client.right > 0 && client.bottom > 0 {
+        FULL_MONITOR_CLIENT.store(((client.right as u64) << 32) | client.bottom as u64, Ordering::Release);
+    }
 }
 
 /// Makes the borderless window fit its picture (the upstream window-fit) for the rest of the
@@ -24998,6 +25006,7 @@ fn switch_borderless(hwnd: HWND) {
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
     // Not held while the window is moved: that sends it messages.
     let was = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).take();
+    store_full_monitor(hwnd, false);
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
@@ -25042,9 +25051,9 @@ fn switch_borderless(hwnd: HWND) {
             placement,
             topmost: fit.topmost,
             letterboxed: fit.letterboxed,
-            full_monitor: fit.full_monitor,
             monitor: fit.monitor,
         });
+        store_full_monitor(hwnd, fit.full_monitor);
     }
 }
 
@@ -25066,8 +25075,8 @@ fn refit_borderless(hwnd: HWND) {
         if let Some(w) = windowed.as_mut().filter(|w| w.hwnd == hwnd.0 as usize) {
             w.topmost = fit.topmost;
             w.letterboxed = fit.letterboxed;
-            w.full_monitor = fit.full_monitor;
             w.monitor = fit.monitor;
+            store_full_monitor(hwnd, fit.full_monitor);
         }
     }
 }
