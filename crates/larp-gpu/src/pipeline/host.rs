@@ -660,7 +660,7 @@ pub(crate) struct Plan {
     pub(crate) needs_inline_v2: bool,
     /// Derived from the finished stage, shared by pipelines using this
     /// translation. Root parameter numbers vary, title table slots do not.
-    promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
+    promoted_slots: OnceLock<Option<PromotedSlots>>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -895,26 +895,41 @@ impl Plan {
     }
 }
 
+// A fifth distinct table already rules out caching. Keep only the bounded
+// slot numbers in each shared plan. All byte values are valid slot numbers.
+#[derive(Default)]
+pub(crate) struct PromotedSlots {
+    slots: [u8; crate::draw::PROMOTED_STAGE_MAX_TABLES],
+    len: u8,
+}
+
+impl std::ops::Deref for PromotedSlots {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.slots[..usize::from(self.len)]
+    }
+}
+
 pub(crate) fn promoted_slots(
     srvs: &[(u8, u8, u32, u32, u32)],
     table_srvs: &[(u8, u8, u32, u8, u32)],
     bundle: Option<&BundlePlan>,
     cbvs: &[(u8, u32, u32)],
-) -> Option<smallvec::SmallVec<[u8; 4]>> {
-    let mut slots = smallvec::SmallVec::new();
+) -> Option<PromotedSlots> {
+    const { assert!(crate::draw::PROMOTED_STAGE_MAX_TABLES <= u8::MAX as usize); }
+    let mut out = PromotedSlots::default();
     for slot in srvs.iter().map(|v| v.1)
         .chain(table_srvs.iter().map(|v| v.1))
         .chain(bundle.into_iter().flat_map(|b| b.entries.iter().map(|v| v.2)))
         .chain(cbvs.iter().map(|v| v.0))
     {
-        if !slots.contains(&slot) {
-            if slots.len() == crate::draw::PROMOTED_STAGE_MAX_TABLES {
-                return None;
-            }
-            slots.push(slot);
+        if !out.contains(&slot) {
+            *out.slots.get_mut(usize::from(out.len))? = slot;
+            out.len += 1;
         }
     }
-    Some(slots)
+    Some(out)
 }
 
 impl Stage {
@@ -2882,6 +2897,22 @@ fn root_signature(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn promoted_slots_keep_zero_and_255_and_reject_a_fifth_distinct_slot() {
+        let srvs = [(0, 7, 0, 16, 0), (1, 7, 1, 32, 1)];
+        let tables = [(0, 3, 0, 2, 2)];
+        let bundle = BundlePlan {
+            param: 3,
+            count: 2,
+            entries: vec![(0, 1, 7, 0, 2), (1, 2, 0, 1, 2)],
+        };
+        let collect = |cbvs: &[_]| promoted_slots(&srvs, &tables, Some(&bundle), cbvs);
+        let cbvs = [(255, 0, 4), (3, 0, 5), (1, 0, 6)];
+        assert_eq!(collect(&cbvs[..2]).as_deref(), Some([7, 3, 0, 255].as_slice()));
+        assert!(collect(&cbvs).is_none());
+        assert!(promoted_slots(&[], &[], None, &[]).unwrap().is_empty());
+    }
 
     fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         Arc::new(Shader {
