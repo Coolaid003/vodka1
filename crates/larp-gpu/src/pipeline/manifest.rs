@@ -1473,12 +1473,15 @@ mod tests {
 
     #[test]
     fn blob_names_keep_leading_zeros_and_lowercase_hex() {
-        let mut bytes = [0; 16];
-        for value in 0..=u8::MAX {
-            bytes[15] = value;
-            let text = to_hex(&bytes);
-            assert_eq!(text, format!("{value:032x}"));
-            assert_eq!(hex16(&text), Some(bytes));
+        for position in 0..16 {
+            let mut bytes = [0; 16];
+            for value in 0..=u8::MAX {
+                bytes[position] = value;
+                let text = to_hex(&bytes);
+                let expected = u128::from_be_bytes(bytes);
+                assert_eq!(text, format!("{expected:032x}"));
+                assert_eq!(hex16(&text), Some(bytes));
+            }
         }
     }
 
