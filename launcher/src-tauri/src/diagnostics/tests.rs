@@ -201,14 +201,19 @@ fn safe_issue_form_is_allowlisted_and_contains_no_report_data() {
     assert!(crate::COMMUNITY_LINKS.contains(&("report-issue", ISSUE_URL)));
     let url = reqwest::Url::parse(ISSUE_URL).unwrap();
     assert_eq!(url.scheme(), "https");
-    assert_eq!(url.host_str(), Some("github.com"));
-    assert_eq!(url.path(), "/skuza-oss/vodka/issues/new");
+    assert_eq!(url.host_str(), Some("git.gtahub.st"));
+    assert_eq!(url.path(), "/skuza/vodka/issues/new");
     let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(fields.len(), 4);
-    assert_eq!(fields["template"], "bug_report.yml");
+    // Forgejo opens the form by its path in the repository and fills
+    // `field:<id>`. Anything else lands on the empty template list.
+    assert_eq!(fields["template"], ".github/ISSUE_TEMPLATE/bug_report.yml");
+    let form = include_str!("../../../../.github/ISSUE_TEMPLATE/bug_report.yml");
     assert!(!fields["title"].is_empty());
-    assert!(fields["what"].contains("diagnostics"));
-    assert!(fields["logs"].contains("paste"));
+    for (id, text) in [("what", "diagnostics"), ("logs", "paste")] {
+        assert!(form.lines().any(|line| line.trim() == format!("id: {id}")), "{id}");
+        assert!(fields[format!("field:{id}").as_str()].contains(text), "{id}");
+    }
     assert!(ISSUE_URL.len() < 400);
 }
 
