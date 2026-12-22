@@ -20,6 +20,9 @@
 //! per instruction address ([`Answers`]). Nothing on the path of every
 //! exception allocates or blocks.
 //!
+//! `extrq` and `insertq` do not come in loops. With `LARP_PATCH_INSERTQ=1` each
+//! site of theirs is given native code when it first faults ([`bitfield`]).
+//!
 //! The decoding, the bit-field arithmetic and the loop's arithmetic touch no
 //! Windows interface; the rest is compiled for Windows only.
 
@@ -38,6 +41,9 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessorNumber};
+
+#[cfg(windows)]
+pub(crate) mod bitfield;
 
 /// The host's page size: the faulting instruction's page is readable, the
 /// next one need not be.
@@ -490,7 +496,8 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// The kinds of [`Op`] logged once, by [`Op::kind`]'s bits.
 #[cfg(windows)]
 static LOGGED: AtomicU32 = AtomicU32::new(0);
-/// A thread is replacing a `clwb` (see [`jump_over`]).
+/// A thread is replacing an instruction (see [`jump_over`] and
+/// [`bitfield::replace`]).
 #[cfg(windows)]
 static REPLACING: AtomicBool = AtomicBool::new(false);
 
@@ -510,6 +517,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: `room` bytes from `Rip` stay inside its page, which the
     // processor fetched the instruction from.
     unsafe { std::ptr::copy_nonoverlapping(rip as *const u8, bytes.as_mut_ptr(), room) };
+    if bitfield::replaced(bytes.get(..room).unwrap_or(&[]), rip) {
+        return -1;
+    }
     let mut decoded = classify(bytes.get(..room).unwrap_or(&[]), rip);
     if decoded.short && room < WINDOW && next_page_readable(rip) {
         // SAFETY: the rest of the window lies in the page after `Rip`'s,
@@ -521,6 +531,10 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     // SAFETY: forwarded from the caller.
     if !unsafe { apply(ctx, op, decoded.next) } {
         return 0;
+    }
+    if matches!(op, Op::Extrq { .. } | Op::Insertq { .. }) {
+        // SAFETY: the instruction just decoded, which the processor fetched.
+        unsafe { bitfield::replace(op, rip, decoded.next) };
     }
     let (name, bit) = op.kind();
     if LOGGED.fetch_or(bit, Relaxed) & bit == 0 {
