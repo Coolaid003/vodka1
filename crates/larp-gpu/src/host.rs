@@ -26,6 +26,7 @@ use crate::hostmem::Pool;
 
 mod cardwait;
 mod hitch_detail;
+pub(crate) mod removal;
 mod sweepfree;
 mod vblanks;
 pub(crate) mod sendprep;
@@ -3573,8 +3574,7 @@ pub(crate) fn fail_hr(code: windows::core::HRESULT, what: std::fmt::Arguments) -
     let Some(host) = HOST.get().and_then(|h| h.as_ref().ok()) else {
         finish_failure(None, Failure { text: what.to_string(), reason: None, runs: &[] });
     };
-    // SAFETY: a plain query on the published device.
-    let status = unsafe { host.device.GetDeviceRemovedReason() };
+    let status = removal::reason(&host.device);
     let details = generic_failure_details(what, status, code);
     finish_failure(Some(host), details)
 }
@@ -3688,6 +3688,7 @@ fn finish_failure(host: Option<&Host>, Failure { text, reason, runs }: Failure<'
     // The run ends here: nothing is released into the failed device from
     // now on ([`release_later`]).
     HOST_FAILING.store(true, Ordering::Release);
+    let _reporting = removal::reporting();
     if let (Some(host), Some(reason)) = (host, reason) {
         DRED.report(DRED_WAIT, || host.removal_data(runs), |data| {
             let text = removal_text(text, &data, &last_notes(runs), &reason);
@@ -12377,11 +12378,13 @@ fn relay_worker() {
                     drop(line);
                     let flights = flights_of(&items);
                     let runs = flight_runs(&flights);
-                    // SAFETY: a plain query. MAX alone already proves removal.
-                    let status = unsafe { host.device.GetDeviceRemovedReason() };
-                    let reason = removal_reason(status, DXGI_ERROR_DEVICE_REMOVED);
                     let text = format!("device removed while checking relay fences ({completed:?})");
+                    // MAX alone already proves removal. Say so first: the
+                    // query may not return for as long as Windows writes its
+                    // error report ([`removal`]).
+                    tracing::error!("{text}; asking Direct3D for the reason");
                     say_flights(&flight_snapshot(&flights, 3), "checking relay fences at the removal", true);
+                    let reason = removal_reason(removal::reason(&host.device), DXGI_ERROR_DEVICE_REMOVED);
                     finish_failure(Some(host), failure_details(text, reason, &runs));
                 };
                 if n == 0 {
@@ -15955,8 +15958,7 @@ impl Host {
         {
             let flights = flights_of(&items);
             if !flights.is_empty() {
-                // SAFETY: a plain query.
-                if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+                if let Err(reason) = removal::reason(&self.device) {
                     // A removed device's fences read as reached (vkd3d-proton
                     // with its fault report and breadcrumbs off), so these are
                     // every flight the line held, the ones the card finished
@@ -17503,8 +17505,8 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = signal_result(
                 signalled,
-                // SAFETY: a plain query on the device that submitted these runs.
-                |e| removal_reason(unsafe { self.device.GetDeviceRemovedReason() }, e.code()),
+                // The device that submitted these runs.
+                |e| removal_reason(removal::reason(&self.device), e.code()),
                 runs,
                 |details| finish_failure(Some(self), details),
             );
@@ -17708,8 +17710,7 @@ impl Host {
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
         }
-        // SAFETY: a plain query.
-        if let Err(reason) = unsafe { self.device.GetDeviceRemovedReason() } {
+        if let Err(reason) = removal::reason(&self.device) {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {

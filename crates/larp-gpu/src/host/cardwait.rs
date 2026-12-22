@@ -61,9 +61,8 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
                 result.0
             ));
         }
-        // SAFETY: a plain query on the live device.
         if let Some(host) = super::host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+            && super::removal::reason(&host.device).is_err()
         {
             super::fail(format_args!(
                 "host GPU device removed while waiting for {what}"

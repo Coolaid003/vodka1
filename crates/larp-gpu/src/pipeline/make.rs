@@ -1450,9 +1450,20 @@ fn cache_needs_watchdog(warming: bool, probing: bool) -> bool {
     warming || probing
 }
 
+/// Whether [`feeder`] must feed the title's watchdog now.
+fn must_feed() -> bool {
+    WAITING.load(Ordering::Relaxed) != 0
+        || IN_WAIT.load(Ordering::Relaxed) != 0
+        || AT_PHASES.load(Ordering::Relaxed)
+        || cache_needs_watchdog(WARMING_CACHE.load(Ordering::Relaxed), drivercache::is_probing())
+        || crate::host::removal::needs_watchdog()
+        || feeds_always()
+}
+
 /// Starts, once, the thread that feeds the title's watchdog twice a second
 /// while pipelines are queued or being made ([`WAITING`]) or a title thread
-/// waits for one, or all the time ([`feeds_always`]) (its heartbeat changes,
+/// waits for one, while a lost device is being reported
+/// ([`crate::host::removal`]), or all the time ([`feeds_always`]) (its heartbeat changes,
 /// as when the title advances: the watchdog ends the title after 30 seconds
 /// without a change), and ends the wait episodes ([`end_episode`]).
 ///
@@ -1474,13 +1485,7 @@ fn feeder() {
                     drivercache::long_wait();
                 }
                 let at = HEARTBEAT.load(Ordering::Relaxed);
-                if at != 0
-                    && (WAITING.load(Ordering::Relaxed) != 0
-                        || IN_WAIT.load(Ordering::Relaxed) != 0
-                        || AT_PHASES.load(Ordering::Relaxed)
-                        || cache_needs_watchdog(WARMING_CACHE.load(Ordering::Relaxed), drivercache::is_probing())
-                        || feeds_always())
-                {
+                if at != 0 && must_feed() {
                     // SAFETY: the heartbeat of this build of the title
                     // (`larp_loader::watchdog_heartbeat`), an aligned
                     // 8-byte value in its mapped data; the title only
@@ -4308,6 +4313,12 @@ mod tests {
         assert!(cache_needs_watchdog(true, false));
         assert!(cache_needs_watchdog(false, true));
         assert!(cache_needs_watchdog(true, true));
+    }
+
+    #[test]
+    fn a_removal_report_feeds_the_watchdog() {
+        let _report = crate::host::removal::reporting();
+        assert!(must_feed());
     }
 
     impl Queue {
