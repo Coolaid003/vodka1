@@ -22509,8 +22509,8 @@ impl Host {
         // The picture's size, which the fitting and the mouse mapping read; the buffer may differ.
         let packed_size = (u64::from(size[0]) << 32) | u64::from(size[1]);
         let was_size = SWAPCHAIN_SIZE.swap(packed_size, Ordering::AcqRel);
-        if was_size != packed_size {
-            // A new picture size: a borderless window fits it again on its own thread.
+        if refit_needed(was_size, packed_size) {
+            // The first picture or another aspect: a borderless window fits it again on its own thread.
             let shown = SHOWN_IN.load(Ordering::Acquire);
             if shown != 0 {
                 post_refit(HWND(shown as *mut std::ffi::c_void));
@@ -24861,6 +24861,15 @@ pub fn picture_client_bounds(client: [u32; 2]) -> [i32; 4] {
     ]
 }
 
+/// Whether a borderless window has to be fitted again when the picture goes from `was` to `now`
+/// (packed as in [`SWAPCHAIN_SIZE`]): for the first picture and for another aspect. A size of the
+/// same aspect lands in the same rectangle.
+fn refit_needed(was: u64, now: u64) -> bool {
+    let (was_w, was_h) = (was >> 32, was & 0xFFFF_FFFF);
+    let (now_w, now_h) = (now >> 32, now & 0xFFFF_FFFF);
+    was != now && (was == 0 || now_w * was_h != now_h * was_w)
+}
+
 /// Asks the shown window's thread to fit the borderless window again.
 fn post_refit(hwnd: HWND) {
     // SAFETY: posts to our presentation window; handled on its own thread (`alt_enter`).
@@ -26586,8 +26595,17 @@ mod prelude_sends_tests {
 mod borderless_tests {
     use super::{
         ASKED_BORDERLESS, ASKED_WINDOWED, Borderless, PerMonitorDpiAwareness, fit_aspect,
-        startup_borderless,
+        refit_needed, startup_borderless,
     };
+
+    #[test]
+    fn refits_for_the_first_picture_and_another_aspect_only() {
+        let size = |w: u64, h: u64| (w << 32) | h;
+        assert!(refit_needed(0, size(2560, 1440)));
+        assert!(!refit_needed(size(2560, 1440), size(2560, 1440)));
+        assert!(!refit_needed(size(2560, 1440), size(1920, 1080)));
+        assert!(refit_needed(size(2560, 1440), size(1920, 1200)));
+    }
 
     #[cfg(windows)]
     #[test]
