@@ -3572,9 +3572,13 @@ mod queue_tests {
     fn a_staging_bypass_keeps_new_queues_at_the_weighted_front() {
         const MIB: u32 = 1 << 20;
         let (bypassing, blocked, arriving) = (1, 2, 3);
-        // Exercise both levels of the scheduler: a new class and a new
-        // lane within one class. Class then sequence break ties.
-        for priorities in [[-1, 1, 2], [1, 1, 1]] {
+        // Equal clocks use class index, then submission order. A new
+        // Normal lane therefore wins the tie against blocked Realtime.
+        for (priorities, order) in [
+            ([-1, 1, 2], [blocked, arriving, blocked]),
+            ([1, 1, 1], [blocked, arriving, blocked]),
+            ([-1, 2, 0], [arriving, blocked, blocked]),
+        ] {
             let mut lanes = test_lanes(64 << 20);
             for (id, priority) in [bypassing, blocked, arriving].into_iter().zip(priorities) {
                 lanes.lanes.insert(id, Lane::new(priority, 8));
@@ -3590,7 +3594,7 @@ mod queue_tests {
             lanes.finish(&bypass, Ok(()));
             lanes.finish(&hold, Ok(()));
 
-            for expected in [blocked, arriving, blocked] {
+            for expected in order {
                 let job = lanes.start().unwrap();
                 assert_eq!(job.lane, expected, "priorities {priorities:?}");
                 lanes.finish(&job, Ok(()));
