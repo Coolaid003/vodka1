@@ -829,6 +829,9 @@ struct TransientUav {
 impl TransientUav {
     fn take(kind: TransientKind, size: u64) -> Option<Self> {
         let need = size.max(256).checked_next_multiple_of(256)?;
+        // A concurrent drain can leave this limit stale. Taking a buffer
+        // cannot refill the pool. Before caching it, put samples again
+        // and checks for drains since that sample began.
         let limit = trim_transients();
         let poolable = need <= limit.min(32 << 20);
         if poolable {
