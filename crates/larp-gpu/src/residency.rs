@@ -31,6 +31,7 @@ struct Paging {
     /// enqueue in flight: the paging queue need not signal them in order).
     free: Vec<PagingFence>,
     pending: Vec<Pending>,
+    probe: usize,
 }
 
 // VODKA owns one device for the lifetime of the process.
@@ -38,6 +39,7 @@ static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
 static PAGING: Mutex<Paging> = Mutex::new(Paging {
     free: Vec::new(),
     pending: Vec::new(),
+    probe: 0,
 });
 
 /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
@@ -81,6 +83,43 @@ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
     }
 }
 
+// Between submissions a burst of textures can finish paging without a
+// gate or descriptor write to prune the queue. On a free-list miss look
+// for one reusable fence, without scanning a growing backlog each time.
+fn take_fence() -> Option<PagingFence> {
+    let mut p = paging();
+    if let Some(free) = p.free.pop() {
+        return Some(free);
+    }
+    let Paging { pending, probe, .. } = &mut *p;
+    let done = take_completed(pending, probe, |e| {
+        // SAFETY: the pending entry owns this fence through the query.
+        (e.value, unsafe { e.fence.GetCompletedValue() })
+    })?;
+    PENDING.store(pending.len() as u64, Ordering::Release);
+    drop(p);
+    // Release the old resource outside PAGING. The next enqueue starts
+    // with a fresh set of queue waits even when the fence is reused.
+    Some(PagingFence { fence: done.fence, value: done.value })
+}
+
+fn take_completed<T>(pending: &mut Vec<T>, probe: &mut usize, values: impl Fn(&T) -> (u64, u64)) -> Option<T> {
+    // Advance twice on misses so one new entry per enqueue cannot keep
+    // the cursor following the newest, still unfinished operation.
+    for _ in 0..pending.len().min(2) {
+        if *probe >= pending.len() {
+            *probe = 0;
+        }
+        let i = *probe;
+        *probe += 1;
+        let (requested, completed) = values(&pending[i]);
+        if completed != u64::MAX && completed >= requested {
+            return Some(pending.swap_remove(i));
+        }
+    }
+    None
+}
+
 /// Hands `resource`, created not resident ([`texture_heap_flag`]), to the
 /// paging queue. `false` where that was refused: the caller lets it go and
 /// creates it resident, as before.
@@ -93,8 +132,7 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. The caller has yet to publish the texture.
-    let free = paging().free.pop();
-    let mut f = match free {
+    let mut f = match take_fence() {
         Some(f) => f,
         // SAFETY: a plain creation.
         None => match unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) } {
@@ -285,6 +323,25 @@ pub(crate) fn timing_counts() -> [u64; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paging_burst_reuses_only_completed_fences_between_prunes() {
+        let mut probe = 0;
+        let mut pending = vec![(4, 3), (5, u64::MAX), (9, 9)];
+        assert_eq!(take_completed(&mut pending, &mut probe, |e| *e), None);
+        pending.push((7, 6));
+        assert_eq!(take_completed(&mut pending, &mut probe, |e| *e), Some((9, 9)));
+        assert_eq!(pending, [(4, 3), (5, u64::MAX), (7, 6)]);
+
+        // A regular gate can shrink the queue between allocations.
+        pending.clear();
+        assert_eq!(take_completed(&mut pending, &mut probe, |e| *e), None);
+        for value in 1..=64 {
+            pending.push((value, value));
+            assert_eq!(take_completed(&mut pending, &mut probe, |e| *e), Some((value, value)));
+            assert!(pending.is_empty());
+        }
+    }
 
     #[test]
     fn failed_queue_wait_keeps_fallback_and_only_deduplicates_success() {
