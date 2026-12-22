@@ -14827,10 +14827,11 @@ impl Host {
         }
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
-        for u in uploads {
-            retire(u.buffer);
-            retire(u.host);
-        }
+        retire_object_uploads(
+            seen,
+            uploads.into_iter().map(|u| (u.buffer, u.host)),
+            |buffer| buffer.as_raw() as usize,
+        );
     }
 
     fn card_sent_at(&self, queue: usize, fence: u64) {
@@ -26501,6 +26502,101 @@ mod borderless_tests {
             assert_ne!(AreDpiAwarenessContextsEqual(before, after), 0);
         }
     }
+}
+
+/// A single arena can supply several planes. Keep one reference per
+/// buffer in this submission, even when other uploads separate its cuts.
+fn retire_object_uploads<B: 'static, H: 'static>(
+    mut seen: FastSet<usize>,
+    mut uploads: impl ExactSizeIterator<Item = (B, H)>,
+    key: impl Fn(&B) -> usize,
+) {
+    // A pair of planes needs just one comparison and no extra allocation.
+    if uploads.len() <= 2 {
+        let Some((buffer, host)) = uploads.next() else { return };
+        let id = key(&buffer);
+        retire(buffer);
+        if let Some((other, destination)) = uploads.next() {
+            if key(&other) != id {
+                retire(other);
+            }
+            retire([host, destination]);
+        } else {
+            retire(host);
+        }
+        return;
+    }
+    // Reuse the barrier set's storage, discarding its texture keys.
+    seen.clear();
+    seen.reserve(uploads.len());
+    let mut hosts = Vec::with_capacity(uploads.len());
+    for (buffer, host) in uploads {
+        if seen.insert(key(&buffer)) {
+            retire(buffer);
+        }
+        hosts.push(host);
+    }
+    // All destinations wait for this same submission. Keep their Arc
+    // references together, leaving raw buffers visible to the reaper.
+    retire(hosts);
+}
+
+#[test]
+fn object_upload_retirement_keeps_each_buffer_once_per_submission() {
+    use std::sync::Arc;
+
+    if crate::descriptor::stage::run_isolated(
+        "host::object_upload_retirement_keeps_each_buffer_once_per_submission",
+    ) {
+        return;
+    }
+
+    let arena = Arc::new(1);
+    let dedicated = Arc::new(2);
+    let host = Arc::new(3);
+    let other = Arc::new(4);
+    let key = |b: &Arc<i32>| Arc::as_ptr(b) as usize;
+    let mut seen = FastSet::default();
+    seen.insert(key(&arena));
+
+    let first = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    let uploads = [
+        (arena.clone(), host.clone()),
+        (dedicated.clone(), host.clone()),
+        (arena.clone(), other.clone()),
+    ];
+    retire_object_uploads(seen, uploads.into_iter(), key);
+    assert_eq!(RETIRED.lock().unwrap().len(), 3);
+    assert_eq!(Arc::strong_count(&arena), 2);
+    assert_eq!(Arc::strong_count(&dedicated), 2);
+    assert_eq!(Arc::strong_count(&host), 3);
+    assert_eq!(Arc::strong_count(&other), 2);
+
+    let second = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    let pair = [(arena.clone(), host.clone()), (arena.clone(), other.clone())];
+    retire_object_uploads(FastSet::default(), pair.into_iter(), key);
+    assert_eq!(Arc::strong_count(&arena), 3);
+    FINISHED.store(first, Ordering::Release);
+    bury(first);
+    assert_eq!(Arc::strong_count(&arena), 2);
+    assert_eq!(Arc::strong_count(&dedicated), 1);
+    assert_eq!(Arc::strong_count(&host), 2);
+    assert_eq!(Arc::strong_count(&other), 2);
+
+    FINISHED.store(second, Ordering::Release);
+    bury(second);
+    assert_eq!(Arc::strong_count(&arena), 1);
+    assert_eq!(Arc::strong_count(&host), 1);
+    assert_eq!(Arc::strong_count(&other), 1);
+
+    let third = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+    let pair = [(arena.clone(), host.clone()), (dedicated.clone(), other.clone())];
+    retire_object_uploads(FastSet::default(), pair.into_iter(), key);
+    assert_eq!(Arc::strong_count(&arena), 2);
+    assert_eq!(Arc::strong_count(&dedicated), 2);
+    FINISHED.store(third, Ordering::Release);
+    bury(third);
+    assert_eq!(Arc::strong_count(&dedicated), 1);
 }
 
 /// Deduplicates upload buffers by key and sums each unique buffer's width
