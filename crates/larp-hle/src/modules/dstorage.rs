@@ -629,6 +629,9 @@ fn scheduling() -> &'static Scheduling {
 struct Lanes {
     /// Set and consumed under the same lock as the worker sleep predicate.
     reclaim_zlib: bool,
+    /// One closed generation and the shards still to scan. Entries stay
+    /// charged to the cache and evictable until a worker gets to them.
+    closed_file: Option<(u64, u16)>,
     barrier_prio: bool,
     barrier_overrides: u8,
     lanes: HashMap<u64, Lane>,
@@ -821,6 +824,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         let scheduler = SCHEDULER.get_or_init(|| Scheduler {
             lanes: Mutex::new(Lanes {
                 reclaim_zlib: false,
+                closed_file: None,
                 barrier_prio: policy.barrier_prio,
                 barrier_overrides: 0,
                 lanes: HashMap::new(),
@@ -897,6 +901,34 @@ fn scheduler() -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // Release can run on the title thread. Never wait for the scheduler
+    // or build up a queue of scans. On refusal the caller cleans up inline.
+    fn defer_file(&self, id: u64, mask: u16) -> bool {
+        let Ok(mut lanes) = self.lanes.try_lock() else {
+            return false;
+        };
+        if lanes.primary_workers == 0 || lanes.closed_file.is_some() {
+            return false;
+        }
+        lanes.closed_file = Some((id, mask));
+        self.work.notify_one();
+        true
+    }
+
+    // Both paths to sleep have checked pressure and runnable reads under
+    // this lock. Check them again between shards, even after a failed demotion.
+    fn wait_or_retire<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        let Some((id, mask)) = lanes.closed_file else {
+            return self.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        };
+        let bit = 1 << mask.trailing_zeros();
+        let rest = mask ^ bit;
+        lanes.closed_file = (rest != 0).then_some((id, rest));
+        drop(lanes);
+        inflate_cache::retire_file(id, bit);
+        self.lock()
     }
 
     // Never wait on the present thread. A busy scheduler gets another
@@ -1101,11 +1133,11 @@ fn work(scheduler: &'static Scheduler, burst: bool, reader: usize, guard: bool) 
                     if let Some(next) = lanes.start_for(burst, guard, &scheduler.work) {
                         next
                     } else {
-                        lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                        lanes = scheduler.wait_or_retire(lanes);
                         continue;
                     }
                 } else {
-                    lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+                    lanes = scheduler.wait_or_retire(lanes);
                     continue;
                 }
             }
@@ -2659,6 +2691,7 @@ mod queue_tests {
     fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             reclaim_zlib: false,
+            closed_file: None,
             barrier_prio: false,
             barrier_overrides: 0,
             lanes: HashMap::new(),
@@ -4317,6 +4350,10 @@ mod queue_tests {
         let state = StatusArray::new(1, false);
         assert!(state.begin(0));
         Instance::create(Object::new("dstorage status array", &STATUS_VTABLE), state).cast()
+    }
+
+    pub(super) fn idle_scheduler() -> Scheduler {
+        test_scheduler(test_lanes(STAGING))
     }
 
     fn test_scheduler(lanes: Lanes) -> Scheduler {

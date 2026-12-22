@@ -61,20 +61,29 @@ impl Drop for Generation {
         if mask == 0 {
             return;
         }
-        // Like insert_and_collect, reserve before locking and reuse the
-        // same space across shards. Close can run on a non-worker thread.
-        let mut retired = Vec::new();
-        let _ = retired.try_reserve_exact(MAX_ENTRIES);
-        for (i, shard) in shards().iter().enumerate() {
-            if mask & (1 << i) != 0 {
-                let whole = shard
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_file(self.id, &mut retired);
-                // Drop the detached shard and any collected buffers unlocked.
-                drop(whole);
-                retired.clear();
-            }
+        if !super::SCHEDULER
+            .get()
+            .is_some_and(|s| s.defer_file(self.id, mask))
+        {
+            retire_file(self.id, mask);
+        }
+    }
+}
+
+pub(super) fn retire_file(id: u64, mask: u16) {
+    // Like insert_and_collect, reserve before locking and reuse the
+    // same space across shards. Close can run on a non-worker thread.
+    let mut retired = Vec::new();
+    let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    for (i, shard) in shards().iter().enumerate() {
+        if mask & (1 << i) != 0 {
+            let whole = shard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove_file(id, &mut retired);
+            // Drop the detached shard and any collected buffers unlocked.
+            drop(whole);
+            retired.clear();
         }
     }
 }
@@ -1438,6 +1447,9 @@ pub(super) mod tests {
 
     #[test]
     fn queued_disk_hit_is_retired_on_last_release() {
+        if !alone("LARP_TEST_INLINE_RETIRE") {
+            return;
+        }
         use super::super::{QueuedRequest, release};
 
         let handle = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
@@ -1463,6 +1475,51 @@ pub(super) mod tests {
         assert!(!bucket.order.contains(&key));
         assert_eq!(active.as_slice(), &[7; 32]);
         assert_eq!(Arc::strong_count(&active), 1);
+    }
+
+    #[test]
+    fn idle_worker_retires_one_shard_at_a_time_and_overflow_runs_inline() {
+        use super::super::{SCHEDULER, queue_tests};
+        if !alone("LARP_TEST_IDLE_RETIRE") {
+            return;
+        }
+        // Drive the worker by hand so it cannot race the assertions.
+        let scheduler = SCHEDULER.get_or_init(queue_tests::idle_scheduler);
+        let file = Generation::new();
+        let mut blocks = [0, 4096].map(|offset| {
+            let key = Key {
+                source: Source::File { generation: file.id, offset, bytes: 4 },
+                size: 4096,
+            };
+            let index = shard_index(&key);
+            file.remember(index);
+            (index, Miss::remember(key, MIB, vec![1; 4096]))
+        });
+        blocks.sort_by_key(|(index, _)| *index);
+        let [(first, a), (last, b)] = blocks;
+        assert_ne!(first, last);
+        let id = file.id;
+        drop(file);
+
+        let other = Generation::new();
+        let k = key(other.id);
+        other.remember(shard_index(&k));
+        let idle = Miss::remember(k, MIB, vec![2; 8]);
+        drop(other);
+        assert_eq!(Arc::strong_count(&idle), 1);
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.closed_file, Some((id, (1 << first) | (1 << last))));
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (2, 2));
+        let lanes = scheduler.wait_or_retire(lanes);
+        assert_eq!(lanes.closed_file, Some((id, 1 << last)));
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (1, 2));
+        let lanes = scheduler.wait_or_retire(lanes);
+        assert!(lanes.closed_file.is_none());
+        assert_eq!(Arc::strong_count(&b), 1);
+        assert!(!scheduler.defer_file(id, 1));
+        drop(lanes);
+        scheduler.lock().primary_workers = 0;
+        assert!(!scheduler.defer_file(id, 1));
     }
 
     #[test]
