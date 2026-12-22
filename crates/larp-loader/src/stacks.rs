@@ -58,9 +58,13 @@ struct BasicInfo {
 #[repr(C, align(16))]
 struct Aligned(CONTEXT);
 
-/// Prints every other thread's stack to stderr. Each thread is suspended
-/// only while its context is read and unwound into a buffer allocated
-/// beforehand (it may hold the heap lock).
+/// Logs every other thread's stack, so that it also reaches `LARP_LOG_FILE`:
+/// under Proton stderr may be lost. Each thread is suspended only while its
+/// context is read and unwound into a buffer allocated beforehand (it may
+/// hold the heap lock).
+///
+/// One event per thread, not per line: the log's queue drops what does not
+/// fit, and a title has well over a hundred threads.
 pub fn dump_stacks() {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) = unsafe {
@@ -88,8 +92,7 @@ pub fn dump_stacks() {
     }
     // SAFETY: we opened it.
     unsafe { CloseHandle(snapshot) };
-    let mut stderr = std::io::stderr();
-    let _ = writeln!(stderr, "larp: stacks of {} threads", ids.len());
+    tracing::warn!("larp: stacks of {} threads", ids.len());
     let title = crate::threads::title_bounds();
     for id in ids {
         // SAFETY: opens a thread of our own process.
@@ -106,8 +109,9 @@ pub fn dump_stacks() {
         // SAFETY: zeroed is a valid CONTEXT.
         let mut context = Aligned(unsafe { std::mem::zeroed() });
         let (frames, (priority, base)) = frames_of(thread, &mut context);
+        let mut out = Vec::new();
         let _ = writeln!(
-            stderr,
+            out,
             "  thread {id} \"{}\" start {} priority {priority} (base {base})",
             name_of(thread),
             locate(start_of(thread))
@@ -116,11 +120,12 @@ pub fn dump_stacks() {
             && let Some(&pc) = frames.first()
             && let Some(rva) = title_frame(pc as usize, image, size)
         {
-            let _ = report_title(&mut stderr, &context.0, image, rva);
+            let _ = report_title(&mut out, &context.0, image, rva);
         }
         for (i, pc) in frames.into_iter().enumerate() {
-            let _ = writeln!(stderr, "    #{i:<2} {}", locate(pc as usize));
+            let _ = writeln!(out, "    #{i:<2} {}", locate(pc as usize));
         }
+        tracing::warn!("{}", String::from_utf8_lossy(&out).trim_end());
         // SAFETY: we opened it.
         unsafe { CloseHandle(thread) };
     }
@@ -331,6 +336,40 @@ fn report_table(out: &mut impl Write, data: usize, index: u32, mask: u32) -> std
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Under Proton the log file may be all a report has.
+    #[test]
+    fn stacks_reach_the_log_file() {
+        const CHILD: &str = "LARP_TEST_STACKS_LOG";
+        if std::env::var_os(CHILD).is_some() {
+            larp_core::logging::init();
+            let (stop, wait) = std::sync::mpsc::channel::<()>();
+            let parked = std::thread::Builder::new()
+                .name("stacks-test".into())
+                .spawn(move || wait.recv())
+                .unwrap();
+            dump_stacks();
+            larp_core::logging::flush();
+            drop(stop);
+            let _ = parked.join();
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("larp-stacks-{}.log", std::process::id()));
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "stacks::tests::stacks_reach_the_log_file"])
+            .env(CHILD, "1")
+            .env("LARP_LOG", "info")
+            .env("LARP_LOG_FILE", &path)
+            .status()
+            .unwrap();
+        let log = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(status.success());
+        let log = log.unwrap();
+        assert!(log.contains("larp: stacks of "), "{log}");
+        let named = log.find("\"stacks-test\" start ").expect(&log);
+        assert!(log[named..].contains("\n    #0  "), "{log}");
+    }
 
     #[test]
     fn title_frame_excludes_other_images_and_the_end() {
