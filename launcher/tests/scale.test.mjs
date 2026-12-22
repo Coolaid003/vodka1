@@ -6,7 +6,10 @@ import { launcherScript, modules, statements } from './launcher-source.mjs'
 
 const scale = modules.find(file => file.fileName === 'scale.ts')
 const source = scale.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isExportDeclaration(node))
-const script = new Script(launcherScript(source.map(node => node.getText()).join('\n')), { filename: 'launcher:scale' })
+const handlers = ['changedSettings', 'resetActiveSettingsTab', 'resetSetting', 'flashSaved', 'updateSyncPill']
+const functions = statements.filter(node => ts.isFunctionDeclaration(node) && handlers.includes(node.name?.text))
+const script = new Script(launcherScript([...source, ...functions]
+  .map(node => node.getText().replace(/^export /, '')).join('\n')), { filename: 'launcher:scale' })
 
 function launcher(localStorage) {
   const values = new Map()
@@ -45,12 +48,12 @@ test('auto UI zoom scales cleanly across compact, default, 1080p, 1440p and 4K w
   assert.equal(computeAutoUiZoom(1040, 700, 0), 1)
 })
 
-test('header tries compact text before icons and restores full labels as space returns', () => {
+test('header keeps the official domain visible until only icons fit and restores labels as space returns', () => {
   const fn = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'fitTopBar')
   const classes = new Set()
   let available = 380
   const nav = {
-    getBoundingClientRect: () => ({ width: available }),
+    getBoundingClientRect: () => ({ width: available + (classes.has('support-icons') ? 100 : 0) }),
     querySelectorAll: () => [
       { getBoundingClientRect: () => ({ left: 0, right: 80 }) },
       { getBoundingClientRect: () => ({ left: 220, right: classes.has('compact-links') ? 290 : 360 }) },
@@ -62,7 +65,13 @@ test('header tries compact text before icons and restores full labels as space r
   }
   const app = { app: { querySelector: () => top }, getComputedStyle: () => ({ paddingInlineStart: '5px' }) }
   runInNewContext(launcherScript(fn.getText()), app)
-  for (const [width, expected] of [[380, []], [300, ['compact-links']], [260, ['compact-links', 'icon-links']], [380, []]]) {
+  for (const [width, expected] of [
+    [380, []],
+    [300, ['compact-links']],
+    [260, ['compact-links', 'support-icons']],
+    [190, ['compact-links', 'support-icons', 'icon-links']],
+    [380, []],
+  ]) {
     available = width
     app.fitTopBar()
     assert.deepEqual([...classes], expected)
@@ -105,6 +114,46 @@ test('interface size validates stored preferences and persists the next choice a
   assert.equal(launcher(storage).readUiScale(), '1.15')
   values.set('vodka.uiScale', '1')
   assert.equal(app.readUiScale(), '1')
+})
+
+test('a failed scale reset applies Auto without claiming it was saved, then recovers', async () => {
+  let stored = '1.3'
+  const storage = { getItem: () => stored, setItem: blocked }
+  const app = launcher(storage)
+  const pill = { classList: { add() {}, remove() {}, toggle() {}, contains: () => false }, querySelector: () => null }
+  Object.assign(app, {
+    tab: 'Settings', savingCount: 0, saveFlashText: 'Saved', el: () => pill,
+    t: String, tx: String, backendText: String, search: '', settingsTab: 'launcher',
+    config: {}, boot: { defaultLaunch: {} }, definitions: new Map(), bindingDefaults: {},
+    settingsSections: () => [{ id: 'launcher', label: 'Launcher', keys: ['uiScale'] }],
+    confirmSection: async () => true, flushSettingWrites() {},
+    drawSettingsTabContent() { app.canReset = app.changedSettings(app.settingsSections()).has('uiScale') },
+    window: { clearTimeout() {}, setTimeout() {} },
+  })
+  await app.resetSetting('uiScale', {})
+  assert.equal(app.readUiScale(), 'auto')
+  assert.deepEqual(app.zooms, [1])
+  assert.equal(stored, '1.3')
+  assert.match(pill.innerHTML, /Save failed/)
+  assert.equal(pill.title, 'Interface size')
+  app.flashSaved('Another setting')
+  assert.match(pill.innerHTML, /Save failed/)
+
+  app.saveError = { message: 'Config error', retry() {} }
+  app.updateSyncPill()
+  assert.equal(pill.title, 'Config error')
+  assert.match(pill.innerHTML, /Retry/)
+  app.saveError = undefined
+  app.updateSyncPill()
+  assert.equal(pill.title, 'Interface size')
+
+  assert.equal(app.canReset, true)
+  storage.setItem = (_key, value) => { stored = value }
+  await app.resetActiveSettingsTab({})
+  assert.equal(stored, 'auto')
+  assert.equal(app.canReset, false)
+  assert.match(pill.innerHTML, /<span>Saved<\/span>/)
+  assert.equal(pill.role, 'status')
 })
 
 test('a pending resize in Auto cannot undo a manual size choice', async () => {
@@ -166,14 +215,21 @@ test('a redraw preserves fallback until native zoom succeeds again', async () =>
   assert.equal(style.zoom, '')
 })
 
+function assertEffectiveZoom(cssZoom, nativeZoom, expected) {
+  const actual = Number(cssZoom) * nativeZoom
+  assert.ok(Math.abs(actual - expected) < 1e-9, `Expected zoom ${expected}, got ${actual}`)
+}
+
 test('fallback scales relative to the last native zoom', async () => {
-  const app = launcher()
-  app.writeUiScale('1.3')
-  await app.applyUiScale()
-  app.getCurrentWebview = blocked
-  app.writeUiScale('1.15')
-  await app.applyUiScale()
-  assert.equal(Number(app.document.documentElement.style.zoom) * 1.3, 1.15)
+  for (const [native, target] of [[1.3, 1.15], [1.5, 0.9]]) {
+    const app = launcher()
+    app.writeUiScale(String(native))
+    await app.applyUiScale()
+    app.getCurrentWebview = blocked
+    app.writeUiScale(String(target))
+    await app.applyUiScale()
+    assertEffectiveZoom(app.document.documentElement.style.zoom, native, target)
+  }
 })
 
 for (const fails of [true, false]) {
@@ -193,7 +249,7 @@ for (const fails of [true, false]) {
     first.resolve()
     await pending
     const { zoom } = app.document.documentElement.style
-    if (fails) assert.equal(Number(zoom) * 1.3, 1.15)
+    if (fails) assertEffectiveZoom(zoom, 1.3, 1.15)
     else assert.equal(zoom, '')
   })
 }

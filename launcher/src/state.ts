@@ -54,6 +54,8 @@ class LauncherState {
   updateInfo: UpdateInfo | undefined
   updateChecking = false
   updateInstalling = false
+  /** A VIrage benchmark owns the game until it finishes. */
+  benchmarkActive = false
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
   dismissedVersion = ''
@@ -70,6 +72,7 @@ class LauncherState {
   settingFlushTimer: number | undefined
   savingCount = 0
   saveError: { message: string; retry?: () => Promise<void> } | undefined
+  unsavedUiScale: string | undefined
   saveFlashText = ''
   saveFlashTimer: number | undefined
   ready = false

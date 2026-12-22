@@ -55,7 +55,9 @@ function flashSaved(label: string): void {
 function updateSyncPill(): void {
   const pill = el('settings-sync-pill')
   if (!pill) return
-  const failure = state.saveError
+  // Keep a session-only size visible without replacing a retryable config error.
+  const failure = state.saveError ?? (state.tab === 'Settings' && state.unsavedUiScale !== undefined
+    ? { message: t('Interface size') } : undefined)
   if (failure && !state.savingCount) {
     // Keep the live region and a focused Retry button stable across chrome updates.
     if (pill.classList.contains('is-error') && pill.title === backendText(failure.message) &&

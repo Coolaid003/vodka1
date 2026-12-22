@@ -1,5 +1,5 @@
 import { pinKeys, type Pin } from '../../runner-settings'
-import { flashSaved } from '../../feedback'
+import { flashSaved, updateSyncPill } from '../../feedback'
 import { activeConsoleProfile, consoleProfileEdit } from '../../graphics-presets'
 import { clearTrimUndo } from '../../vram-fit'
 import { t } from '../../i18n'
@@ -27,7 +27,7 @@ export function changedSettings(sections: Section[]): Set<string> {
       } else if (key === 'language') {
         if (state.config.language !== 'auto') changed.add(key)
       } else if (key === 'uiScale') {
-        if (readUiScale() !== 'auto') changed.add(key)
+        if (state.unsavedUiScale !== undefined || readUiScale() !== 'auto') changed.add(key)
       } else if (key === 'rememberWindowState') {
         if (state.config.rememberWindowState === false) changed.add(key)
       } else if (key === 'bindings' || key === 'shaderReplace') {
@@ -142,9 +142,9 @@ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void
     await saveConfig(undefined, { key, value: true })
     flashSaved(t('Saved'))
   } else if (key === 'uiScale') {
-    writeUiScale('auto')
+    if (writeUiScale('auto')) flashSaved(t('Saved'))
+    else updateSyncPill()
     await applyUiScale()
-    flashSaved(t('Saved'))
   } else if (key === 'theme') {
     state.config.theme = buildThemeForPreset('ember')
     applyThemeToDocument(state.config.theme)

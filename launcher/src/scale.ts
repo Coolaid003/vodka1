@@ -1,3 +1,4 @@
+import { state } from './state'
 import { renderChoices } from './ui'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -18,24 +19,25 @@ let dispatchedRequest = 0
 let targetZoom = 0
 let nativeRequest = 0
 let nativeZoom = 1
-let unsavedUiScale: string | undefined
 
 function readUiScale(): string {
   try {
-    const value = unsavedUiScale ?? localStorage.getItem(UI_SCALE_KEY)
+    const value = state.unsavedUiScale ?? localStorage.getItem(UI_SCALE_KEY)
     return value && UI_SCALE_CHOICES.some(([v]) => v === value) ? value : 'auto'
   } catch {
     return 'auto'
   }
 }
 
-function writeUiScale(value: string): void {
+function writeUiScale(value: string): boolean {
   try {
     localStorage.setItem(UI_SCALE_KEY, value)
-    unsavedUiScale = undefined
+    state.unsavedUiScale = undefined
+    return true
   } catch {
     // A failed write can leave an older preference readable.
-    unsavedUiScale = value
+    state.unsavedUiScale = value
+    return false
   }
 }
 
