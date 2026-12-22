@@ -281,7 +281,7 @@ pub(crate) fn host_lists_of(this: This) -> smallvec::SmallVec<[Borrowed; 2]> {
 /// The last owner of a thin recording is returning its closed back to the
 /// pool. Whether the shell now holds nothing: no host, and a cleared state.
 pub(super) fn release_back(this: This) -> bool {
-    let (earlier, uploads, gate, host, pristine);
+    let (earlier, uploads, gate, host, buffers, pristine);
     {
         let mut list = locked_recording(this);
         earlier = std::mem::take(&mut list.earlier);
@@ -290,10 +290,10 @@ pub(super) fn release_back(this: This) -> bool {
         // A detached host belongs solely to the flight. Otherwise this is
         // an abandoned or synchronously completed recording. Its cut parts
         // were settled and closed at each cut, the tail at title close.
-        if !list.taken {
+        buffers = (!list.taken).then(|| {
             list.tables_done();
-            list.state.release_back_buffers();
-        }
+            list.state.take_back_buffers()
+        });
         host = list.host.take();
         pristine = list.pristine;
         if !list.taken && list.closed && list.state.heap_pass_owed == 0 {
@@ -304,7 +304,7 @@ pub(super) fn release_back(this: This) -> bool {
     }
     // Only the final borrower may join a parked close and release allocators.
     // Do that off-lock, even when the shell will fit in BACKS.
-    drop((gate, uploads, earlier, host));
+    drop((buffers, gate, uploads, earlier, host));
     pristine
 }
 

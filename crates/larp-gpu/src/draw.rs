@@ -3637,12 +3637,19 @@ impl Drop for State {
 }
 
 impl State {
-    /// At final back-list return, the recording can no longer be submitted.
-    /// Drop the draw state's own buffer references even if a synchronous
-    /// submission already gave back the descriptor tables.
-    pub(crate) fn release_back_buffers(&mut self) {
-        crate::host::Reuse::reuse(&mut self.upload_blocks);
-        self.rect_indirect_cache = None;
+    /// At final back-list return keep small allocations for reuse.
+    /// The host list still owns the uploaded buffers. Hand oversized
+    /// storage and the indirect cache to the caller to drop off-lock.
+    #[must_use]
+    pub(crate) fn take_back_buffers(&mut self) -> impl Sized + use<> {
+        let blocks = &mut self.upload_blocks;
+        let oversized = if vec_retained_bytes(blocks) > crate::host::KEEP_BYTES {
+            std::mem::take(blocks)
+        } else {
+            blocks.clear();
+            Vec::new()
+        };
+        (oversized, self.rect_indirect_cache.take().map(|cache| cache.buffer))
     }
 
     /// The list's submission has run (submissions are waited for): the
