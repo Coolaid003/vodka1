@@ -44,7 +44,10 @@
 //! - A chunk of over 61441 bytes gets a block of its own: 64 KiB pages, a
 //!   power of two of them, aligned to the block's size, from a buddy
 //!   allocator over the arena's pages ([`Buddy`]). Prefer the newest warm
-//!   block of that order, then the lowest free address that fits.
+//!   block of that order. On a miss, prefer the lowest free address for
+//!   the map's largest order and the smallest fit for smaller orders.
+//!   Keep low addresses throughout if multiple chunks can share slots
+//!   in the same class.
 //! - A smaller chunk gets 4 KiB slots in a small page (one 64 KiB page of 16
 //!   slots); a chunk of the CPU (a resource map's virtual chunk) and one of
 //!   the GPU (a physical chunk) never share a page. The first run of free
@@ -880,10 +883,12 @@ impl Buddy {
         Buddy { free }
     }
 
-    /// A block of 2^`order` pages: the lowest free one that fits.
-    fn take(&mut self, order: usize) -> Option<u32> {
-        let (mut k, at) =
-            (order..=MAX_ORDER).filter_map(|k| Some((k, *self.free[k].first()?))).min_by_key(|&(_, at)| at)?;
+    /// A low address can split the only block that fits a larger chunk
+    /// of this map. Below the given order, take the smallest fit first,
+    /// breaking ties by address. Keep single-order maps packed low.
+    fn take(&mut self, order: usize, smallest_fit_below: usize) -> Option<u32> {
+        let mut fits = (order..=MAX_ORDER).filter_map(|k| Some((k, *self.free[k].first()?)));
+        let (mut k, at) = if order < smallest_fit_below { fits.next() } else { fits.min_by_key(|&(_, at)| at) }?;
         self.free[k].remove(&at);
         while k > order {
             k -= 1;
@@ -947,6 +952,7 @@ struct State {
 
 #[derive(Default)]
 struct Attempt {
+    smallest_fit_below: usize,
     allow_reclaim: bool,
     used_warm: bool,
     checked_slots: [bool; 2],
@@ -1277,7 +1283,7 @@ impl State {
             return Ok((page, 0));
         }
         add(WARM_MISSES, 1);
-        let Some(page) = self.buddy.take(order) else {
+        let Some(page) = self.buddy.take(order, attempt.smallest_fit_below) else {
             // An earlier warm hit can itself prevent buddy coalescing.
             if attempt.allow_reclaim && (1u32 << order) <= self.pages
                 && (attempt.used_warm || self.warm.bytes != 0
@@ -1942,6 +1948,8 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
     // SAFETY: as above.
     let size = |i: usize| unsafe { chunk(map, i).add(2).read_unaligned() };
     let mut blocks = 0u64;
+    let mut largest = 0;
+    let mut small = [0; 2];
     for i in 0..count {
         let s = size(i);
         if s >= BIG {
@@ -1955,13 +1963,19 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8, allow
                 return Handed::Refused(RefusalKind::Budget);
             };
             blocks = total;
+            largest = largest.max(s);
+        } else {
+            small[usize::from(i >= virtuals)] += 1;
         }
     }
     if !t.allows(blocks) {
         return Handed::Refused(RefusalKind::Budget);
     }
     t.set_used(t.used() + blocks);
-    let mut attempt = Attempt { allow_reclaim, ..Attempt::default() };
+    // Slots use the lowest page with room. Moving a new small page past
+    // an existing one can change how later chunks pack and cost a page.
+    let smallest_fit_below = if small[0] > 1 || small[1] > 1 { 0 } else { order_for(largest) };
+    let mut attempt = Attempt { smallest_fit_below, allow_reclaim, ..Attempt::default() };
     let mut done = 0;
     let mut failure = None;
     for i in 0..count {
@@ -3600,7 +3614,7 @@ mod tests {
         with_map_pool(64 * PAGE as u64, 16, |_, st| {
             // Window 0..4 holds a live page, 4..8 is warm with more committed,
             // 8..12 is warm and free, and 12..16 is free.
-            let live = st.buddy.take(0).unwrap();
+            let live = st.buddy.take(0, 0).unwrap();
             assert_eq!(live, 0);
             st.buddy = Buddy::new(16, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].into_iter());
             st.warm.push(2, 1, 2);
@@ -3957,6 +3971,84 @@ mod tests {
 
         // SAFETY: live map.
         unsafe { free_map(req.as_mut_ptr().cast()) };
+    }
+
+    #[test]
+    fn mixed_map_preserves_the_only_four_page_block() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let arena = TestArena::open(8, 8 * page);
+        let mut low = resource_map(1, &[4 * page]);
+        let mut pinned = resource_map(2, &[2 * page, page]);
+        // Return pages 0..4 to the buddy. Pages 4..7 stay live, leaving
+        // page 7 for the first chunk and only 0..4 for the second.
+        TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+        // SAFETY: live maps in the isolated arena, freed once after success.
+        unsafe {
+            assert!(alloc_map(low.as_mut_ptr().cast()));
+            assert!(alloc_map(pinned.as_mut_ptr().cast()));
+            free_map(low.as_mut_ptr().cast());
+            let refused = total_refusals();
+            for first in [page, SLOT as u64] {
+                let mut mixed = resource_map(1, &[first, 4 * page]);
+                assert!(alloc_map(mixed.as_mut_ptr().cast()));
+                assert_eq!(mixed[1], mixed[3]);
+                assert_eq!(mixed[3] as usize, arena.base + 7 * PAGE);
+                assert_eq!(mixed[6] as usize, arena.base);
+                assert_eq!(TEST_USED.load(Relaxed), 8 * page);
+                assert_eq!(total_refusals(), refused);
+                free_map(mixed.as_mut_ptr().cast());
+            }
+            free_map(pinned.as_mut_ptr().cast());
+            let mut whole = single_virtual_map(8 * page);
+            assert!(alloc_map(whole.as_mut_ptr()));
+            free_map(whole.as_mut_ptr());
+        }
+        assert_eq!(TEST_USED.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn buddy_splits_the_smallest_fit_and_breaks_ties_by_address() {
+        let mut same = Buddy::new(5, std::iter::empty());
+        assert_eq!(same.take(0, 0), Some(0));
+
+        // Free runs 0..4, 4..6 and 8..10. No single page is free on its own.
+        let mut buddy = Buddy::new(10, [6, 7].into_iter());
+        assert_eq!(buddy.take(0, 2), Some(4));
+        assert_eq!(buddy.take(1, 2), Some(8));
+        assert_eq!(buddy.take(2, 2), Some(0));
+        assert_eq!(buddy.take(1, 2), None);
+        assert_eq!(buddy.take(0, 2), Some(5));
+    }
+
+    #[test]
+    fn mixed_map_preserves_first_fit_for_repeated_slot_requests() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let page = PAGE as u64;
+        let slot = SLOT as u64;
+        for virtuals in [3, 0] {
+            let arena = TestArena::open(8, 4 * page);
+            TEST_HEADROOM.store(HEADROOM_CRITICAL - 1, Relaxed);
+            let mut low = single_virtual_map(2 * page);
+            let mut pin = resource_map(virtuals.min(1), &[10 * slot]);
+            let mut map = resource_map(virtuals, &[12 * slot, 4 * slot, 6 * slot, 2 * page]);
+            // SAFETY: live maps in the isolated arena, each released once.
+            unsafe {
+                assert!(alloc_map(low.as_mut_ptr()));
+                assert!(alloc_map(pin.as_mut_ptr().cast()));
+                free_map(low.as_mut_ptr());
+                // The first two chunks must share page 0. Starting at page 3
+                // puts the second in page 2's six-slot gap, stranding the third.
+                assert!(alloc_map(map.as_mut_ptr().cast()));
+                assert_eq!(map[3] as usize, arena.base);
+                assert_eq!(map[6] as usize, arena.base + 12 * SLOT);
+                assert_eq!(map[9] as usize, arena.base + 2 * PAGE + 10 * SLOT);
+                assert_eq!(TEST_USED.load(Relaxed), 4 * page);
+                free_map(map.as_mut_ptr().cast());
+                free_map(pin.as_mut_ptr().cast());
+            }
+            assert_eq!(TEST_USED.load(Relaxed), 0);
+        }
     }
 
     #[test]
