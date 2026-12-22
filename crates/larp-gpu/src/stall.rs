@@ -287,7 +287,7 @@ pub(crate) fn start() {
                         stacks("no frame begun");
                     }
                 }
-                if removal_check_due(said, s, checked_s) {
+                if removal_check_due(said, s, checked_s, crate::drivercache::is_probing()) {
                     checked_s = s;
                     // A removal that no other thread reports (the relay
                     // blocked in the D3D12 runtime) ends the run here, as
@@ -304,8 +304,11 @@ pub(crate) fn start() {
 /// removal can show only seconds after that report (a fence reading
 /// UINT64_MAX 28 s into a stall in #4124), and the title's watchdog ends
 /// the run at 30 s, so checking only at the reports would miss it.
-fn removal_check_due(said: u32, s: u64, checked_s: u64) -> bool {
-    said > 0 && s > checked_s
+/// Not while the NVIDIA driver cache probe runs: a stalled driver may hold
+/// a process-wide lock there, and a device query could block the watchdog
+/// (`host::fail_without_device`).
+fn removal_check_due(said: u32, s: u64, checked_s: u64, probing_driver_cache: bool) -> bool {
+    said > 0 && s > checked_s && !probing_driver_cache
 }
 
 /// What prints every thread's stack (`larp_loader::dump_stacks`,
@@ -360,9 +363,7 @@ fn name_of(thread: u32) -> String {
     }
 }
 
-/// Says what every thread with a slot is waiting for, and the locks'
-/// state, under `why`.
-pub(crate) fn say(why: &str) {
+fn report(why: &str, probing_driver_cache: bool) -> (String, Vec<String>) {
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
@@ -395,7 +396,7 @@ pub(crate) fn say(why: &str) {
         format!("last taken by thread {t} \"{}\" {} ms ago", name_of(t as u32), now.saturating_sub(at))
     };
     let head = format!(
-        "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
+        "stall: {why}; probing_driver_cache={probing_driver_cache}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
         crate::host::submitting_now(),
         lines.len(),
         if locks.0 { "held" } else { "free" },
@@ -404,6 +405,14 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
+    lines.extend(queues);
+    (head, lines)
+}
+
+/// Says what every thread with a slot is waiting for, and the locks'
+/// state, under `why`.
+pub(crate) fn say(why: &str) {
+    let (head, lines) = report(why, crate::drivercache::is_probing());
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
@@ -413,13 +422,13 @@ pub(crate) fn say(why: &str) {
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
-            for line in lines.iter().chain(&queues) {
+            for line in &lines {
                 let _ = writeln!(file, "  {line}");
             }
         }
     }
     tracing::warn!("{head}");
-    for line in lines.iter().chain(&queues) {
+    for line in &lines {
         tracing::warn!("  stall: {line}");
     }
 }
@@ -430,8 +439,14 @@ mod removal_check_tests {
 
     #[test]
     fn no_removal_check_before_the_stall_is_said() {
-        assert!(!removal_check_due(0, 19, 0));
-        assert!(!removal_check_due(0, 25, 0));
+        assert!(!removal_check_due(0, 19, 0, false));
+        assert!(!removal_check_due(0, 25, 0, false));
+    }
+
+    #[test]
+    fn no_removal_check_while_the_driver_cache_probe_runs() {
+        assert!(removal_check_due(1, 21, 20, false));
+        assert!(!removal_check_due(1, 21, 20, true));
     }
 
     #[test]
@@ -444,11 +459,19 @@ mod removal_check_tests {
             if said == 0 && s >= 20 {
                 said = 1;
             }
-            if removal_check_due(said, s, checked_s) {
+            if removal_check_due(said, s, checked_s, false) {
                 checked_s = s;
                 checked.push(s);
             }
         }
         assert_eq!(checked, (20..=30).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn stall_report_identifies_a_live_driver_cache_probe() {
+    let (head, _) = report("no frames", true);
+    assert!(head.starts_with("stall: no frames; probing_driver_cache=true;"));
+    let (head, _) = report("no frames", false);
+    assert!(head.starts_with("stall: no frames; probing_driver_cache=false;"));
 }

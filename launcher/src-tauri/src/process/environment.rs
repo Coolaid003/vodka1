@@ -93,6 +93,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_GAME_LANGUAGE",
     "LARP_ULTRAWIDE",
     "LARP_MODS_DIR",
+    "LARP_NO_LETTERBOX",
     "LARP_NO_TEARING",
     "LARP_VSYNC",
     "LARP_ASYNC_COMPUTE",
@@ -396,14 +397,18 @@ fn build_for_adapter(
     } else if runtime == DlssFg::Int8 {
         child.env("LARP_DLSS_INT8_FG", "1");
     }
-    let output = if launch.resolution == DEFAULT {
-        crate::hardware::default_resolution(&launch.console, display)
+    // Only Auto can delegate the display size and other options to uw-options.ini.
+    let ultrawide = launch.ultrawide && launch.resolution == DEFAULT;
+    let output = if launch.resolution != DEFAULT {
+        Some(launch.resolution.as_str())
+    } else if ultrawide {
+        // Even outside auto_res's bounds, a fixed size in uw-options.ini can apply.
+        None
     } else {
-        &launch.resolution
+        let size = crate::hardware::default_resolution(&launch.console, display);
+        (size != crate::hardware::default_resolution(&launch.console, None)).then_some(size)
     };
-    if launch.resolution != DEFAULT
-        || output != crate::hardware::default_resolution(&launch.console, None)
-    {
+    if let Some(output) = output {
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
         child.env(resolution.env.unwrap(), output);
     }
@@ -418,7 +423,7 @@ fn build_for_adapter(
     }
     child
         .env("LARP_RT", LAUNCH_RT)
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
+        .env("LARP_ULTRAWIDE", if ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.
     if kind == Kind::Play || !crate::platform::WRAPPED {
@@ -492,6 +497,9 @@ fn build_for_adapter(
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
     }
+    if launch.no_letterbox {
+        child.env("LARP_NO_LETTERBOX", "1");
+    }
     if !launch.allow_tearing {
         child.env("LARP_NO_TEARING", "1");
     }
@@ -504,8 +512,8 @@ fn build_for_adapter(
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }
-    if kind == Kind::Play && launch.rain_fix {
-        child.env("LARP_RAIN_FIX", "1");
+    if kind == Kind::Play {
+        child.env("LARP_RAIN_FIX", if launch.rain_fix { "1" } else { "0" });
     } else {
         child.env_remove("LARP_RAIN_FIX");
     }
