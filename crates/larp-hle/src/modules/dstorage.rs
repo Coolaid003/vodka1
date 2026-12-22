@@ -2896,6 +2896,7 @@ mod queue_tests {
         let job = lanes.start().unwrap();
         lanes.finish(&job, Ok(()));
         push_read(&mut lanes, 0, STAGING as u32);
+        assert_eq!(lanes.lanes[&0].clock, 1 << 20);
         push_read(&mut lanes, 1, 4096);
         for id in [1, 0] {
             let job = lanes.start().unwrap();
@@ -2906,26 +2907,32 @@ mod queue_tests {
 
     #[test]
     fn a_running_read_still_counts_even_after_releasing_staging() {
-        let mut lanes = test_lanes(STAGING);
-        for id in 0..2 {
-            lanes.lanes.insert(id, Lane::new(2, 16));
+        for finished in [false, true] {
+            let mut lanes = test_lanes(STAGING);
+            for id in 0..2 {
+                lanes.lanes.insert(id, Lane::new(2, 16));
+            }
+            push_read(&mut lanes, 0, 1 << 20);
+            let mut large = lanes.start().unwrap();
+            lanes.release_staging(&mut large);
+            if finished {
+                lanes.finish(&large, Ok(()));
+            }
+            push_read(&mut lanes, 0, 4096);
+            push_read(&mut lanes, 1, 4096);
+            push_read(&mut lanes, 1, 4096);
+            // Only a completed read can have its charge capped. At 4 KiB
+            // the returning read wins the tie with lane 1's second read.
+            let expected = if finished { [1, 0, 1] } else { [1, 1, 0] };
+            for (index, id) in expected.into_iter().enumerate() {
+                let job = lanes.start().unwrap();
+                assert_eq!(job.lane, id, "finished={finished}");
+                lanes.finish(&job, Ok(()));
+                if index == 0 && !finished {
+                    lanes.finish(&large, Ok(()));
+                }
+            }
         }
-        push_read(&mut lanes, 0, 1 << 20);
-        let mut large = lanes.start().unwrap();
-        lanes.release_staging(&mut large);
-        push_read(&mut lanes, 0, 4096);
-        push_read(&mut lanes, 1, 4096);
-        push_read(&mut lanes, 1, 4096);
-        let other = lanes.start().unwrap();
-        assert_eq!(other.lane, 1);
-        lanes.finish(&other, Ok(()));
-        lanes.finish(&large, Ok(()));
-        let second = lanes.start().unwrap();
-        assert_eq!(second.lane, 1);
-        lanes.finish(&second, Ok(()));
-        let tail = lanes.start().unwrap();
-        assert_eq!(tail.lane, 0);
-        lanes.finish(&tail, Ok(()));
     }
 
     #[test]
@@ -3307,19 +3314,25 @@ mod queue_tests {
         let mut lanes = test_lanes(16 << 20);
         lanes.lanes.insert(1, Lane::new(0, 8));
         if close {
-            // Tie the lane clocks after the hold so the earlier 12 MiB read wins.
+            // Queue the hold before the warm-up finishes. A full drain
+            // would cap lane 2's charge when its small reads arrive.
             lanes.lanes.insert(2, Lane::new(0, 8));
             push_read(&mut lanes, 2, 10 << 20);
-            let warmup = lanes.start().unwrap();
-            lanes.finish(&warmup, Ok(()));
         }
         push_read(&mut lanes, 1, 10 << 20);
+        if close {
+            let warmup = lanes.start().unwrap();
+            assert_eq!(warmup.lane, 2);
+            lanes.finish(&warmup, Ok(()));
+        }
         let hold = lanes.start().unwrap();
         push_read(&mut lanes, 1, 12 << 20);
         if close {
             for _ in 0..=MAX_HOL_BYPASS {
                 push_read(&mut lanes, 2, 1 << 20);
             }
+            // With equal charges, the earlier 12 MiB read wins.
+            assert_eq!(lanes.lanes[&1].clock, lanes.lanes[&2].clock);
             for _ in 0..MAX_HOL_BYPASS {
                 let small = lanes.start().unwrap();
                 assert_eq!(small.lane, 2);
