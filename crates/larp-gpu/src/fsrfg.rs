@@ -330,31 +330,17 @@ impl Context {
         if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
             return Err(format!("the context is not asked for: {why}"));
         }
-        let mut handle = match create(size, format, render, flags, None) {
-            Ok(handle) => handle,
-            Err(first) => {
-                // The default version can fail where an older one works (the
-                // 4.0.1 of a Linux upgrade shim on RADV, #2601): the next
-                // versions the runtime offers, newest first.
-                let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
-                let mut tried = vec![format!("default: FidelityFX {first}")];
-                let mut made = None;
-                for (id, name) in offered.iter().skip(1) {
-                    match create(size, format, render, flags, Some(*id)) {
-                        Ok(handle) => {
-                            tracing::warn!(
-                                version = %name,
-                                "FSR frame generation: the default version's context could not be made (FidelityFX {first}); {name} is used"
-                            );
-                            made = Some(handle);
-                            break;
-                        }
-                        Err(code) => tried.push(format!("{name}: FidelityFX {code}")),
-                    }
-                }
-                made.ok_or_else(|| format!("the context could not be made ({})", tried.join(", ")))?
-            }
-        };
+        let (mut handle, older) = first_made(
+            |version| create(size, format, render, flags, version),
+            || ffx::versions(ffx::CREATE_FRAMEGENERATION),
+            ffx::device_removed,
+        )?;
+        if let Some((name, first)) = older {
+            tracing::warn!(
+                version = %name,
+                "FSR frame generation: the default version's context could not be made (FidelityFX {first}); {name} is used"
+            );
+        }
         let provider = ffx::provider(&mut handle).unwrap_or_else(|| "?".to_owned());
         let mut usage = MemoryUsage::default();
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
@@ -362,6 +348,38 @@ impl Context {
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
         Ok(Context { handle, size, max_render: render, next: AtomicU64::new(0), provider, memory })
     }
+}
+
+/// What `create` makes with the runtime's default version, else with the first
+/// older one of `offered` that works (newest first, the default leading), then
+/// with that version's name and the default's error code. The default can fail
+/// where an older version works: 4.0.1 of a Linux upgrade shim on RADV. A lost
+/// device ends the search, since no version can work on it.
+fn first_made<T>(
+    mut create: impl FnMut(Option<u64>) -> Result<T, u32>,
+    offered: impl FnOnce() -> Vec<(u64, String)>,
+    removed: impl Fn() -> bool,
+) -> Result<(T, Option<(String, u32)>), String> {
+    let first = match create(None) {
+        Ok(made) => return Ok((made, None)),
+        Err(code) => code,
+    };
+    let mut tried = vec![format!("default: FidelityFX {first}")];
+    if !removed() {
+        for (id, name) in offered().into_iter().skip(1) {
+            match create(Some(id)) {
+                Ok(made) => return Ok((made, Some((name, first)))),
+                Err(code) => tried.push(format!("{name}: FidelityFX {code}")),
+            }
+            if removed() {
+                break;
+            }
+        }
+    }
+    if removed() {
+        tried.push("the host device is removed".to_owned());
+    }
+    Err(format!("the context could not be made ({})", tried.join(", ")))
 }
 
 /// A context made by the runtime, with the `version` of [`ffx::versions`]
@@ -487,7 +505,35 @@ impl Context {
 
 #[cfg(test)]
 mod tests {
-    use super::{unfit_context, unfit_frame};
+    use super::{first_made, unfit_context, unfit_frame};
+
+    #[test]
+    fn an_older_version_is_tried_only_when_the_default_fails_on_a_live_device() {
+        use std::cell::RefCell;
+        let offered = || vec![(40, "4.0.1".to_owned()), (31, "3.1.6".to_owned()), (30, "3.1.5".to_owned())];
+        // `works`: what the runtime can make; `lost`: calls after which the device is gone.
+        let run = |works: &[Option<u64>], lost: usize| {
+            let calls = RefCell::new(vec![]);
+            let made = first_made(
+                |v| {
+                    calls.borrow_mut().push(v);
+                    if works.contains(&v) { Ok(v) } else { Err(3) }
+                },
+                offered,
+                || calls.borrow().len() >= lost,
+            );
+            (made, calls.into_inner())
+        };
+        assert_eq!(run(&[None, Some(31)], 9), (Ok((None, None)), vec![None]));
+        assert_eq!(run(&[Some(31), Some(30)], 9), (Ok((Some(31), Some(("3.1.6".to_owned(), 3)))), vec![None, Some(31)]));
+        let (none, calls) = run(&[], 9);
+        assert_eq!(calls, [None, Some(31), Some(30)]);
+        assert_eq!(none.unwrap_err(), "the context could not be made (default: FidelityFX 3, 3.1.6: FidelityFX 3, 3.1.5: FidelityFX 3)");
+        let (gone, calls) = run(&[Some(31)], 1);
+        assert_eq!(calls, [None]);
+        assert!(gone.unwrap_err().ends_with("the host device is removed)"));
+        assert_eq!(run(&[Some(30)], 2).1, [None, Some(31)]);
+    }
 
     #[test]
     fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {
