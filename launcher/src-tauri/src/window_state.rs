@@ -298,15 +298,17 @@ fn caption_colorref_and_dark(theme: Option<&Theme>) -> (u32, bool) {
 #[cfg(windows)]
 mod custom_frame {
     use windows::Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
             Dwm::{
                 DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
                 DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
             },
             Gdi::{
-                GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
-                MonitorFromWindow,
+                CreateSolidBrush, DeleteObject, ExcludeClipRect, FillRect, GetMonitorInfoW,
+                GetWindowDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MapWindowPoints,
+                MonitorFromRect, MonitorFromWindow, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
+                ReleaseDC,
             },
         },
         UI::{
@@ -527,6 +529,37 @@ mod custom_frame {
             }
         }
         paint_chrome(hwnd, color, dark);
+        // SAFETY: only asks for a new WM_NCPAINT, so a theme change reaches the strips too.
+        unsafe {
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_FRAME | RDW_INVALIDATE);
+        }
+    }
+
+    /// Fill everything outside the client area with the frame color. Windows
+    /// paints a captionless sizing frame in COLOR_ACTIVEBORDER (light gray), and
+    /// the DWM border hides only part of the strip, so a gray line stayed
+    /// visible at the left, right and bottom edges.
+    fn paint_strips(hwnd: HWND, color: u32) {
+        // SAFETY: called on the owning thread; the DC and brush are released here.
+        unsafe {
+            let (mut window, mut client) = (RECT::default(), RECT::default());
+            if GetWindowRect(hwnd, &mut window).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+                return;
+            }
+            let mut origin = [POINT::default()];
+            MapWindowPoints(Some(hwnd), None, &mut origin);
+            let (x, y) = (origin[0].x - window.left, origin[0].y - window.top);
+            let dc = GetWindowDC(Some(hwnd));
+            if dc.is_invalid() {
+                return;
+            }
+            ExcludeClipRect(dc, x, y, x + client.right, y + client.bottom);
+            let brush = CreateSolidBrush(COLORREF(color));
+            let all = RECT { left: 0, top: 0, right: window.right - window.left, bottom: window.bottom - window.top };
+            FillRect(dc, &all, brush);
+            let _ = DeleteObject(brush.into());
+            ReleaseDC(Some(hwnd), dc);
+        }
     }
 
     unsafe extern "system" fn frame(
@@ -542,6 +575,19 @@ mod custom_frame {
                 (*(l.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
             } else if msg == WM_NCDESTROY {
                 let _ = RemoveWindowSubclass(hwnd, Some(frame), id);
+            }
+            if matches!(msg, WM_NCPAINT | WM_NCACTIVATE)
+                && let Some((color, _)) = cached_chrome(hwnd)
+            {
+                // LPARAM -1 keeps DefWindowProc from painting its own frame on
+                // activation. Tao still needs the message for its focus events.
+                let res = if msg == WM_NCACTIVATE {
+                    DefSubclassProc(hwnd, msg, w, LPARAM(-1))
+                } else {
+                    LRESULT(0)
+                };
+                paint_strips(hwnd, color);
+                return res;
             }
             let res = DefSubclassProc(hwnd, msg, w, l);
             if msg == WM_WINDOWPOSCHANGING
@@ -713,6 +759,62 @@ mod custom_frame {
             assert!(!IsWindowVisible(hwnd).as_bool());
 
             DestroyWindow(hwnd).unwrap();
+        }
+    }
+
+    #[test]
+    fn sizing_frame_strips_take_the_theme_color() {
+        use windows::{Win32::Graphics::Gdi::GetPixel, core::w};
+
+        // Tao insets the client area like this and leaves the strips to Windows.
+        unsafe extern "system" fn inset(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+        ) -> LRESULT {
+            // SAFETY: both WM_NCCALCSIZE forms start with the proposed window rect.
+            unsafe {
+                if msg == WM_NCCALCSIZE {
+                    let rect = &mut *(l.0 as *mut RECT);
+                    (rect.left, rect.top) = (rect.left + 8, rect.top + 1);
+                    (rect.right, rect.bottom) = (rect.right - 8, rect.bottom - 8);
+                    return LRESULT(0);
+                } else if msg == WM_NCDESTROY {
+                    let _ = RemoveWindowSubclass(hwnd, Some(inset), id);
+                }
+                DefSubclassProc(hwnd, msg, w, l)
+            }
+        }
+
+        // SAFETY: this thread owns the window. Windows paints no frame for a hidden or
+        // off-screen window, so it is shown fully transparent, without activation.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                w!("STATIC"), w!(""), WS_OVERLAPPEDWINDOW, 20, 20, 640, 480, None, None, None, None,
+            ).unwrap();
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA).unwrap();
+            assert!(SetWindowSubclass(hwnd, Some(inset), 1, 0).as_bool());
+            install(hwnd);
+            let strips = || {
+                let dc = GetWindowDC(Some(hwnd));
+                let px = [(1, 240), (7, 240), (632, 240), (638, 240), (320, 473), (320, 478), (320, 0)]
+                    .map(|(x, y)| GetPixel(dc, x, y).0);
+                ReleaseDC(Some(hwnd), dc);
+                px
+            };
+            set_chrome(hwnd, 0x000c_0c0c, true);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = SendMessageW(hwnd, WM_NCPAINT, Some(WPARAM(1)), None);
+            let painted = strips();
+            let _ = SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(1)), None);
+            let active = strips();
+            let _ = SendMessageW(hwnd, WM_NCACTIVATE, Some(WPARAM(0)), None);
+            let inactive = strips();
+            set_chrome(hwnd, 0x00f3_f6f7, false);
+            let _ = SendMessageW(hwnd, WM_NCPAINT, Some(WPARAM(1)), None);
+            let light = strips();
+            DestroyWindow(hwnd).unwrap();
+            assert_eq!([painted, active, inactive], [[0x000c_0c0c; 7]; 3]);
+            assert_eq!(light, [0x00f3_f6f7; 7]);
         }
     }
 
