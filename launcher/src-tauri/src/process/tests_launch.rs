@@ -703,8 +703,9 @@ fn an_inherited_xess_rate_keeps_every_dlss_hook_out() {
         (&[(RATE, "fast")], "xess", "4x", Some(4)),
         (&[(KIND, "XeSS"), (RATE, "4X")], "dlss", "off", Some(4)),
         (&[(KIND, "1")], "xess", "2x", None),
-        // For the generator 3 is not a number the game takes.
-        (&[(KIND, "3")], "fsr", "2x", None),
+        (&[(KIND, "3")], "fsr", "2x", Some(2)),
+        // 0 names no generator: the saved one stays.
+        (&[(KIND, "0")], "xess", "2x", Some(2)),
     ];
     for &(env, generator, multiplier, xess) in cases {
         let saved = Values::from([
