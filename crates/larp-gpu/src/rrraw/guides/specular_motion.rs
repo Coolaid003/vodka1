@@ -291,7 +291,7 @@ groupshared float3 sm_n[144];
 float neighbourhood_distance(uint2 texel, uint2 local, float hardware_depth, float3 n, float distance) {
     float z = depth_scale / (hardware_depth + depth_bias);
     float nn = dot(n, n);
-    if (!finite(z) || z <= 0.0 || nn < 0.5) {
+    if (!finite(z) || z <= 0.0 || !finite(nn) || nn < 0.5) {
         return distance;
     }
     float3 view_n = mul(n, (float3x3)world_to_view);
@@ -307,12 +307,16 @@ float neighbourhood_distance(uint2 texel, uint2 local, float hardware_depth, flo
             uint lx = uint(int(local.x) + dx);
             uint ly = uint(int(local.y) + dy);
             float d = sm_d[ly * 12u + lx];
-            if (!(d > 0.05)) {
+            // R16 hit distance reserves 65504 for a valid miss, not infinity.
+            if (!finite(d) || !(d > 0.05) || d > 65504.0) {
                 continue;
             }
             float zq = sm_z[ly * 12u + lx];
             float3 nq = sm_n[ly * 12u + lx];
-            if (!finite(zq) || abs(zq - z) > depth_tol || dot(n, nq) < 0.9 * sqrt(nn * dot(nq, nq))) {
+            float nnq = dot(nq, nq);
+            // Undefined normals must not vote for the distant-reflection class.
+            if (!finite(zq) || zq <= 0.0 || abs(zq - z) > depth_tol
+                    || !finite(nnq) || nnq <= 0.25 || dot(n, nq) < 0.9 * sqrt(nn * nnq)) {
                 continue;
             }
             if (d >= 65504.0) {
@@ -498,5 +502,76 @@ mod tests {
         assert!((moved[2] - 0.125).abs() < 0.001 && moved[3].abs() < 0.001);
         assert_eq!(moved[4..], [0.25, -0.125]);
         assert_eq!(still[4..], moved[4..]);
+    }
+
+    #[test]
+    fn rrraw_specular_motion_ignores_invalid_neighbor_hits() {
+        fn center_motion(hits: [u16; 3], neighbors: [u16; 4]) -> [f32; 2] {
+            let mut f = Fixture::new();
+            let pass = f.pass(ROOT, "", SOURCE);
+            let size = [3, 1];
+            let depth = f.texture(
+                size,
+                DXGI_FORMAT_R32_FLOAT,
+                4,
+                &bytes_u32([0.5f32.to_bits(); 3]),
+                READ,
+                false,
+            );
+            let primary = f.texture(size, FORMAT, 8, &bytes_u32([0; 6]), READ, false);
+            let hit = f.texture(
+                size,
+                DXGI_FORMAT_R16_FLOAT,
+                2,
+                &bytes_u16(hits),
+                READ,
+                false,
+            );
+            let normals = f.texture(
+                size,
+                NORMALS,
+                8,
+                &bytes_u16([
+                    neighbors[0], neighbors[1], neighbors[2], neighbors[3],
+                    0, 0, 0x3c00, 0,
+                    neighbors[0], neighbors[1], neighbors[2], neighbors[3],
+                ]),
+                READ,
+                false,
+            );
+            let output = f.texture(size, FORMAT, 8, &bytes_u32([0; 6]), GUIDES_READ, true);
+            let reads = [
+                depth_view(&depth, size).unwrap(),
+                ReadView::texture(&primary, FORMAT),
+                ReadView::texture(&hit, DXGI_FORMAT_R16_FLOAT),
+                ReadView::texture(&normals, NORMALS),
+                depth_view(&depth, size).unwrap(),
+            ];
+            let writes = [WriteView::texture(&output, size, FORMAT).unwrap()];
+            let current = camera();
+            let mut previous = current;
+            previous.position[0] = 1.0;
+            let words = constants(size, &current, &previous, [1.0; 2]).unwrap();
+            f.dispatch(&pass, &reads, &writes, &words, [1, 1], OutputState::Read);
+            let moved = f.read(&output, 8, GUIDES_READ);
+            f.run();
+            let values = moved.u32_words();
+            [f32::from_bits(values[2]), f32::from_bits(values[3])]
+        }
+
+        let normal = [0, 0, 0x3c00, 0];
+        let reference = center_motion([0, 0x4000, 0], normal);
+        assert!((reference[0] - 0.125).abs() < 0.001 && reference[1].abs() < 0.001);
+        for (hits, neighbors) in [
+            ([0x7bff, 0x4000, 0x7bff], [0; 4]),
+            ([0x7bff, 0x4000, 0x7bff], [0, 0, 0x7e00, 0]),
+            ([0x7c00, 0x4000, 0x7c00], normal),
+        ] {
+            let result = center_motion(hits, neighbors);
+            assert!((result[0] - reference[0]).abs() < 0.001);
+            assert!((result[1] - reference[1]).abs() < 0.001);
+        }
+        let valid_misses = center_motion([0x7bff, 0x4000, 0x7bff], normal);
+        assert!(valid_misses[0].abs() < 0.001 && valid_misses[1].abs() < 0.001);
     }
 }
