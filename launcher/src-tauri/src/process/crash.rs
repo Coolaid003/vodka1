@@ -58,6 +58,7 @@ struct Evidence<'a> {
     import: Option<&'a str>,
     startup: Option<StartupError>,
     image: Option<ImageError>,
+    unknown_build: bool,
     panic: bool,
     archive: bool,
     watchdog: bool,
@@ -109,7 +110,7 @@ const RULES: &[Rule] = &[
     Rule("llvm-memory", |e| e.header.starts_with("llvm error: out of memory"), Likely, "The compiler ran out of memory.", &["Close memory-intensive apps.", SYSTEM]),
     Rule("agility", |e| e.startup == Some(StartupError::Agility), Likely, "Direct3D reported an invalid SDK configuration.", &[if crate::platform::WRAPPED { "Check the runner and vkd3d-proton in System." } else { "Check the Agility SDK in System → Runtimes." }]),
     Rule("d3d12", |e| matches!(e.startup, Some(StartupError::D3d12(_) | StartupError::EnhancedBarriers)), Likely, "Direct3D 12 could not start with the required features.", &[SYSTEM, LOGS]),
-    Rule("game-build", |e| e.startup == Some(StartupError::GameBuild), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
+    Rule("game-build", |e| e.startup == Some(StartupError::GameBuild) || e.unknown_build && e.image == Some(ImageError::Load), Likely, "VODKA could not recognize this game build.", &[VERIFY, UPDATE]),
     Rule("malformed-image", |e| e.image == Some(ImageError::Malformed), Likely, "VODKA could not read the executable image.", &[SYSTEM, VERIFY]),
     Rule("load-image", |e| e.image == Some(ImageError::Load), Likely, "Windows could not load the cached game image.", &[LOGS, VERIFY, UPDATE]),
     Rule("panic", |e| e.panic, Likely, "VODKA stopped on an internal error.", &[UPDATE]),
@@ -178,6 +179,7 @@ pub(super) fn classify(
         image: (hex == 1 && tail.is_empty() && diagnostics.panic.is_none())
             .then_some(diagnostics.image_error)
             .flatten(),
+        unknown_build: diagnostics.unknown_build,
         panic: matches!(hex, 101 | 0xc000_0409)
             && ((diagnostics.panic.is_some() && tail.is_empty())
                 || tail.starts_with("larp: panic on thread ")),
@@ -242,12 +244,17 @@ mod tests {
     use crate::process::Line;
 
     fn card(code: u32, stderr: &[&str], vendor: Option<u32>) -> Crash {
+        card_after(&[], code, stderr, vendor)
+    }
+
+    fn card_after(stdout: &[&str], code: u32, stderr: &[&str], vendor: Option<u32>) -> Crash {
         let mut d = Diagnostics::default();
-        for text in stderr {
+        let stdout = stdout.iter().map(|text| ("stdout", text));
+        for (source, text) in stdout.chain(stderr.iter().map(|text| ("stderr", text))) {
             d.observe(
                 Kind::Play,
                 &Line {
-                    source: "stderr",
+                    source,
                     text: text.to_string(),
                 },
                 &text.to_ascii_lowercase(),
@@ -605,6 +612,13 @@ mod tests {
             card(1, &[load, "Stack backtrace:", "  0: main"], None).id,
             "load-image"
         );
+        // The executable, not its cached copy, is the problem.
+        let unknown = "build          unknown (aaf62c49)";
+        assert_eq!(card_after(&[unknown], 1, &[load], None).id, "game-build");
+        let known = "build          Series X 1.0.2.1 (b99f876b)";
+        assert_eq!(card_after(&[known], 1, &[load], None).id, "load-image");
+        assert_eq!(card(1, &[unknown, load], None).id, "load-image");
+        assert_eq!(card_after(&[unknown], ACCESS, &[], None).id, "access");
         for lines in [
             &[http][..],
             &[malformed, "Error: different"],
