@@ -108,6 +108,9 @@ mod partial_wave_tests;
 mod buffer_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{classifier_uint, code_key, rules_for};
+// rr-raw:begin
+pub use by_hash::{RR_RAW, RrRaw, rr_raw};
+// rr-raw:end
 pub mod sites;
 mod container;
 mod counted;
@@ -115,6 +118,11 @@ mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+pub mod key;
+pub use key::{
+    EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,
+    settings_generation, settings_hash, signature_of,
+};
 mod lower;
 mod made;
 mod meshexact;
@@ -230,7 +238,12 @@ fn rx_9000_device(vendor: u32, device: u32) -> bool {
 pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     let selected = rx_9000_device(vendor, device);
     RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
+    key::settings_changed();
     selected
+}
+
+pub fn host_rx_9000() -> bool {
+    RX_9000.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -487,7 +500,7 @@ pub struct HostShader {
     /// promoted to 1-DWORD native root descriptor tables (`t<t_reg>` in
     /// [`PROMOTED_TABLE_SRV_SPACE`]):
     /// `(t_reg, table_root_slot, table_entry_index, dxil_shape)` where `dxil_shape` is
-    /// `1,2,4,5,6,7,10,11` with bit `0x80` set for unsigned-integer typed views.
+    /// `1,2,4,5,6,7,9,10,11` with bit `0x80` set for unsigned-integer typed views.
     pub promoted_table_srvs: Vec<(u8, u8, u32, u8)>,
     /// How many of [`Self::promoted_table_srvs`], counted from its end, share
     /// one root descriptor table (a *bundle*, `LARP_BUNDLE_TABLE_SRVS`).
@@ -626,6 +639,17 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
     first
 }
+// rr-raw:begin
+
+/// `f`, with the five raw reflection programs translated as their raw siblings.
+pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
+    by_hash::with_rr_raw(raw, f)
+}
+
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    with_raw_reflections(raw, || translate(container))
+}
+// rr-raw:end
 
 /// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
 /// asks for).
@@ -715,16 +739,27 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     s.inputs = vec![position];
     let b = s.entry;
     let h = s.user_data_handle();
-    s.user_data = 1;
+    // The row plus the host's zero, as `lower::Lower::user_at` does (`USER_ZERO`).
+    let zeroed = lower::user_zero_wanted(HwStage::Ps);
+    s.user_data = 1 + u32::from(zeroed);
     let row = s.m.i32(0);
-    let r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    let mut r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    if zeroed {
+        let zero = s.m.extract(b, r, 1);
+        let row = s.m.bin(b, bitcode::Bin::Add, row, zero);
+        r = s.op(b, "cbufferLoadLegacy.i32", bitcode::Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+    }
     let mask = s.m.extract(b, r, 0);
     s.kill_by_quad_mask(b, 0, mask);
     s.m.terminate(b, bitcode::Term::Ret);
+    let mut user_data = vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }];
+    if zeroed {
+        user_data.push(UserData { index: 1, slot: 0, root: RootType::Other(USER_ZERO), dword: 0 });
+    }
     Ok(HostShader {
         stage: HwStage::Ps,
         dxil: s.finish(),
-        user_data: vec![UserData { index: 0, slot: 0, root: RootType::Other(USER_QUAD_MASK), dword: 0 }],
+        user_data,
         samplers: Vec::new(),
         static_samplers: Vec::new(),
         root_cbvs: Vec::new(),
@@ -745,6 +780,11 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         packed_shifts: false,
         lds_meetings: [0; 2],
     })
+}
+
+/// The stage selected by the normal translator, before lowering or substitution.
+pub fn translation_stage(container: &[u8]) -> Result<HwStage, ShaderError> {
+    Ok(translated_program(&Container::parse(container)?)?.stage)
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
@@ -795,7 +835,7 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         {
             // Every lane goes on past the kills; a program that does not translate so leaves
             // at them, as one that does not translate in the first form does.
-            return match lower::with_kills_going_on(|| translate_structured(c, native, p)) {
+            return match with_discard_helpers(by_hash::hash(c), || translate_structured(c, native, p)) {
                 Err(e) => {
                     FELL_BACK.with(|f| f.set(Some(e)));
                     structure::without_live_quads(|| translate_structured(c, native, p))
@@ -829,7 +869,7 @@ pub fn no_live_quads() -> bool {
 /// translated with every lane going on past the kill, the killed ones until the export
 /// ([`lower::with_kills_going_on`]), instead of with the killed lanes leaving at the kill.
 /// `0`, `all`, `rdna-exclusions` or a list of program hashes ([`read_kills_go_on`]). Unset, it takes every such
-/// program on an AMD card but an RX 6000 one ([`kills_go_on_default`]); on another card it
+/// program except host exclusions on AMD beyond RDNA 2 ([`kills_go_on_default`]); on another card it
 /// takes none, whatever it says ([`kills_go_on_takes`]). `0` gives the translations from
 /// before this form: the switch to set where the form removes the device.
 ///
@@ -841,7 +881,7 @@ pub fn no_live_quads() -> bool {
 /// does where AMD's Windows driver removed the device (larp #353).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum KillsGoOn {
-    /// Not set, or not readable: every such program where [`kills_go_on_default`] holds.
+    /// Not set, or not readable: host default minus its program exclusions.
     ByHost,
     /// Keep the host policy except on five reported AMD driver hangs.
     RdnaExclusions,
@@ -851,6 +891,39 @@ enum KillsGoOn {
     All,
     /// A list of program hashes (16 hex digits each, `0x` before them allowed, by commas), in order.
     Named(Vec<u64>),
+}
+
+/// `LARP_HELPER_AT_ENTRY`: of the programs translated with every lane going on past the kill,
+/// those that ask `isHelperLane` once at their entry ([`lower::with_helper_at_entry`]).
+/// Unset: only [`RDNA_DISCARD_PROGRAMS`] on native RDNA 3 (#1832).
+/// `0`/`off`: none. `all`: every one. Otherwise a list of program hashes.
+fn with_discard_helpers<R>(hash: u64, run: impl FnOnce() -> R) -> R {
+    let setting = std::env::var("LARP_HELPER_AT_ENTRY").ok();
+    lower::with_kills_going_on(|| {
+        if helper_at_entry_reads(setting.as_deref(), hash) {
+            lower::with_helper_at_entry(run)
+        } else {
+            run()
+        }
+    })
+}
+
+fn helper_at_entry_reads(value: Option<&str>, hash: u64) -> bool {
+    let Some(value) = value.map(str::trim) else {
+        let facts = translator_facts();
+        return facts.rdna3 && !facts.wine && RDNA_DISCARD_PROGRAMS.contains(&hash);
+    };
+    let value = value.to_ascii_lowercase();
+    if KILLS_GO_ON_NONE.contains(&value.as_str()) {
+        return false;
+    }
+    if KILLS_GO_ON_ALL.contains(&value.as_str()) {
+        return true;
+    }
+    value.split(',').any(|h| {
+        let h = h.trim();
+        u64::from_str_radix(h.strip_prefix("0x").unwrap_or(h), 16).is_ok_and(|v| v == hash)
+    })
 }
 
 /// The words for every program and for none, as `LARP_KILLS_GO_ON` takes them (case aside).
@@ -912,12 +985,38 @@ fn read_kills_go_on(value: Option<&str>) -> (KillsGoOn, Vec<String>) {
     (asked, unread)
 }
 
+// Keep tests of the codegen switches local to the lowering thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_FACTS: std::cell::Cell<Option<TranslatorFacts>> = const { std::cell::Cell::new(None) };
+}
+
+fn translator_facts() -> TranslatorFacts {
+    #[cfg(test)]
+    if let Some(facts) = TEST_FACTS.get() {
+        return facts;
+    }
+    key::translator_facts()
+}
+
+#[cfg(test)]
+fn with_facts<T>(facts: TranslatorFacts, run: impl FnOnce() -> T) -> T {
+    struct Restore(Option<TranslatorFacts>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_FACTS.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_FACTS.replace(Some(facts)));
+    run()
+}
+
 impl KillsGoOn {
     /// Whether the pixel program `hash` has every lane go on past its kills, where `default`
     /// is what unset says ([`kills_go_on_default`]).
     fn takes(&self, default: bool, hash: u64) -> bool {
         match self {
-            KillsGoOn::ByHost => default,
+            KillsGoOn::ByHost => default && !translator_facts().kill_exclusions.contains(&hash),
             KillsGoOn::RdnaExclusions => default && !RDNA_DISCARD_PROGRAMS.contains(&hash),
             KillsGoOn::None => false,
             KillsGoOn::All => true,
@@ -928,7 +1027,16 @@ impl KillsGoOn {
     /// What the translation cache keys: nothing when no program is taken.
     fn key(&self, default: bool) -> Option<String> {
         match self {
-            KillsGoOn::ByHost => default.then(|| "all".to_owned()),
+            KillsGoOn::ByHost => default.then(|| {
+                let mut excluded = translator_facts().kill_exclusions.to_vec();
+                if excluded.is_empty() {
+                    return "all".to_owned();
+                }
+                excluded.sort_unstable();
+                excluded.dedup();
+                let list = excluded.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+                format!("all-but:{list}")
+            }),
             KillsGoOn::RdnaExclusions => default.then(|| "rdna-exclusions".to_owned()),
             KillsGoOn::None => None,
             KillsGoOn::All => Some("all".to_owned()),
@@ -987,7 +1095,7 @@ pub fn kills_go_on_unread() -> &'static [String] {
 }
 
 /// `LARP_KILLS_GO_ON` as it comes out on this host, for the translation cache's key and the
-/// log: `all` (an AMD card's default included), a list of hashes, or nothing where it changes
+/// log: `all`, `all-but:<hashes>`, `rdna-exclusions`, a list of hashes, or nothing where it changes
 /// no translation ([`kills_go_on_key_of`]), so the keys of the hosts and runs it changes
 /// nothing for stay as they were.
 pub fn kills_go_on_key() -> Option<String> {
@@ -1016,6 +1124,32 @@ thread_local! {
     /// Why the last [`translate_built`] on this thread left its killed lanes leaving at the
     /// kill, if it did ([`live_quads_fell_back`]).
     static FELL_BACK: std::cell::Cell<Option<ShaderError>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_SKIP: std::cell::Cell<Option<(u64, PlacementSkip)>> = const { std::cell::Cell::new(None) };
+    static PLACEMENT_AUDIT: std::cell::RefCell<Option<Vec<Result<(), String>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlacementSkip {
+    LoopLimit,
+    Pressure { before: usize, after: usize },
+}
+
+/// Check all placements retained during this offline translation, including retries.
+/// An empty list means no placement was kept. Preserve the enclosing scope on panic.
+pub fn audit_placement<R>(run: impl FnOnce() -> R) -> (R, Vec<Result<(), String>>) {
+    struct Restore(Option<Vec<Result<(), String>>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_AUDIT.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(PLACEMENT_AUDIT.replace(Some(Vec::new())));
+    (run(), PLACEMENT_AUDIT.take().unwrap())
+}
+
+/// Take the most recent skip for the offline translator's report.
+pub fn take_placement_skip() -> Option<(u64, PlacementSkip)> {
+    PLACEMENT_SKIP.take()
 }
 
 /// Whether the last translation on this thread fell back to killed lanes leaving at the kill,
@@ -2088,6 +2222,31 @@ mod kills_go_on_tests {
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
+    fn by_host_exclusions_match_the_key_and_leave_explicit_choices_alone() {
+        const GLASS: u64 = 0xc5d4_ff74_b695_d1f2;
+        super::with_facts(super::TranslatorFacts {
+            kill_exclusions: &[GLASS, 7, GLASS],
+            ..Default::default()
+        }, || {
+            for value in [None, Some("bad")] {
+                let (asked, unread) = read_kills_go_on(value);
+                assert_eq!(unread.is_empty(), value.is_none());
+                assert!(!kills_go_on_takes(&asked, true, true, GLASS));
+                assert!(kills_go_on_takes(&asked, true, true, A));
+                assert_eq!(asked.key(true).as_deref(), Some("all-but:0000000000000007,c5d4ff74b695d1f2"));
+                assert_eq!(kills_go_on_key_of(false, &asked, true, true), None);
+                assert_eq!(kills_go_on_key_of(true, &asked, true, false), None);
+            }
+            for value in ["all", "c5d4ff74b695d1f2", "rdna-exclusions"] {
+                let asked = read_kills_go_on(Some(value)).0;
+                assert!(kills_go_on_takes(&asked, true, true, GLASS));
+                assert_eq!(asked.key(true).as_deref(), Some(value));
+            }
+            assert!(!KillsGoOn::None.takes(true, GLASS));
+        });
+    }
+
+    #[test]
     fn rdna_exclusions_only_change_the_five_programs_on_an_enabled_amd_host() {
         let (policy, unread) = read_kills_go_on(Some(" RDNA-exclusions "));
         assert!(unread.is_empty());
@@ -2187,6 +2346,25 @@ mod kills_go_on_tests {
             assert_eq!(key(value).is_some(), takes, "{value:?}");
         }
         assert!(!kills_go_on_takes(&read(Some("c10e7d95d8266d2a")), true, default, B));
+    }
+
+    #[test]
+    fn helper_at_entry_reads_unset_as_the_rdna_programs() {
+        let listed = super::RDNA_DISCARD_PROGRAMS[2];
+        for rdna3 in [false, true] {
+            for wine in [false, true] {
+                let facts = super::TranslatorFacts { rdna3, wine, ..Default::default() };
+                super::with_facts(facts, || {
+                    for hash in super::RDNA_DISCARD_PROGRAMS {
+                        assert_eq!(super::helper_at_entry_reads(None, hash), rdna3 && !wine);
+                    }
+                    assert!(!super::helper_at_entry_reads(None, 0x1234));
+                    assert!(!super::helper_at_entry_reads(Some("0"), listed));
+                });
+            }
+        }
+        assert!(super::helper_at_entry_reads(Some("all"), 0x1234));
+        assert!(super::helper_at_entry_reads(Some("0x0000000000001234, 59b1ba494f18c894"), 0x1234));
     }
 
     /// `LARP_KILLS_GO_ON` is for an AMD card: on another host it takes no program, unset and

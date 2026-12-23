@@ -3,11 +3,39 @@ use super::*;
 /// The loader appends one timestamped record per panic or fault. A stack alone
 /// can exceed 24 lines, and the previous run can be just seconds old.
 pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<&str> {
+    let mut records = child_records(text, pid, started);
+    let latest = records.next()?;
+    if !crash_reporter_breakpoint(latest.lines().next().unwrap_or_default()) {
+        return Some(latest);
+    }
+    // The title's crash reporter writes its own record right after the
+    // fault it reports, once or more. Prefer that fault when this child
+    // recorded it.
+    let header = |record: &str| record.lines().next().unwrap_or_default().to_owned();
+    let fault = records
+        .find(|record| !crash_reporter_breakpoint(&header(record)))
+        .filter(|record| header(record).starts_with("larp: unhandled exception "));
+    Some(fault.unwrap_or(latest))
+}
+
+/// [`latest_crash_record`] with the crash reporter's own header behind the
+/// fault where it came last, as stderr's evidence has it.
+pub(super) fn crash_record(text: &str, pid: u32, started: u64) -> Option<String> {
+    let record = latest_crash_record(text, pid, started)?;
+    let last = child_records(text, pid, started).next()?;
+    Some(match last.lines().find(|line| crash_reporter_breakpoint(line)) {
+        Some(reporter) if last != record => format!("{record}\n{reporter}"),
+        _ => record.to_owned(),
+    })
+}
+
+/// This child's records, newest first.
+fn child_records(text: &str, pid: u32, started: u64) -> impl Iterator<Item = &str> {
     // A title line may itself quote a timestamp. Only a complete header at
     // the start of a line can end the previous report.
     let mut end = text.len();
     text.rmatch_indices("unix time ")
-        .find_map(|(start, marker)| {
+        .filter_map(move |(start, marker)| {
             if start != 0 && !text[..start].ends_with('\n') {
                 return None;
             }
@@ -20,11 +48,7 @@ pub(super) fn latest_crash_record(text: &str, pid: u32, started: u64) -> Option<
         })
 }
 
-pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> String {
-    // Prefer the child's own output. It survives a fault before the file was flushed.
-    if !report.diagnostics.fault.is_empty() {
-        return report.diagnostics.fault.join("\n");
-    }
+fn crash_file(report: &RunReport, root: &Path, data_dir: &Path) -> String {
     if report.pid == 0 {
         return String::new();
     }
@@ -37,11 +61,60 @@ pub(super) fn crash_tail(report: &RunReport, root: &Path, data_dir: &Path) -> St
             file.seek(SeekFrom::Start(start)).ok()?;
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).ok()?;
-            latest_crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
-                .map(str::to_owned)
+            crash_record(&String::from_utf8_lossy(&bytes), report.pid, report.started)
         })
         .unwrap_or_default()
 }
+
+pub(super) fn crash_evidence(report: &RunReport, root: &Path, data_dir: &Path) -> (String, FaultStack) {
+    let diagnostics = &report.diagnostics;
+    let mut tail = diagnostics.fault.join("\n");
+    let stack = &diagnostics.stack;
+    let reporter = |text: &str| text.lines().find(|line| crash_reporter_breakpoint(line)).map(str::to_owned);
+    // Stderr wins. A truncated stack can only be completed by the same
+    // child's record, with the same fault header and the same frame prefix.
+    // That record also has the half of a fault and its crash reporter that
+    // stderr lost, however many frames either has.
+    let only_reporter = tail.lines().next().is_some_and(crash_reporter_breakpoint);
+    let unexplained = report.exit.code() == Some(BREAKPOINT as i32) && reporter(&tail).is_none();
+    let whole = stack.frames.len() == FaultStack::LIMIT && !only_reporter && !unexplained;
+    if !tail.is_empty() && (!tail.starts_with("unhandled exception ") || whole) {
+        return (tail, stack.clone());
+    }
+    let mut record = crash_file(report, root, data_dir);
+    let (header, file_stack) = FaultStack::from_record(&record);
+    let joined = |text: &mut String, other: &str| {
+        if reporter(text).is_none()
+            && let Some(line) = reporter(other)
+        {
+            text.push('\n');
+            text.push_str(&line);
+        }
+    };
+    if tail.is_empty() {
+        (record, file_stack)
+    } else if only_reporter && header.is_some_and(|header| !crash_reporter_breakpoint(header)) {
+        joined(&mut record, &tail);
+        (record, file_stack)
+    } else {
+        let same = header == tail.lines().next();
+        // Of another fault in the file, the reporter may be that one's.
+        if same || header.is_some_and(crash_reporter_breakpoint) {
+            joined(&mut tail, &record);
+        }
+        // Stderr can lose this line as well.
+        if same
+            && card_wait_at_fault(&tail).is_none()
+            && let Some(s) = card_wait_at_fault(&record)
+        {
+            tail.push_str(&format!("\ncard wait under way: {s} s"));
+        }
+        let longer = same && file_stack.frames.starts_with(&stack.frames);
+        (tail, if longer { file_stack } else { stack.clone() })
+    }
+}
+
+const BREAKPOINT: u32 = 0x8000_0003;
 
 pub(super) fn diagnose_exit(
     kind: Kind,
@@ -50,7 +123,15 @@ pub(super) fn diagnose_exit(
     data_dir: &Path,
     vendor: Option<u32>,
 ) -> (String, Option<StartupError>, Option<crash::Crash>) {
-    let tail = crash_tail(report, root, data_dir);
+    let (tail, stack) = crash_evidence(report, root, data_dir);
+    if matches!(kind, Kind::Play | Kind::Shaders)
+        && report.exit.code() == Some(1)
+        && tail.is_empty()
+        && report.diagnostics.panic.is_none()
+        && let Some(message) = &report.diagnostics.shader_pack_error
+    {
+        return (message.clone(), None, None);
+    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::ExitStatusExt;
@@ -77,11 +158,17 @@ pub(super) fn diagnose_exit(
     }
     let code = guest_code(&tail).or_else(|| report.exit.code());
     let diagnostics = &report.diagnostics;
-    // Keep the original diagnosis in launcher.log even when the UI offers recovery.
-    let message = diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail);
     let startup = diagnostics.startup_error(kind, code, &tail);
     let crash = (kind == Kind::Play && !report.exit.success())
-        .then(|| crash::classify(code, diagnostics, &tail, startup, vendor));
+        .then(|| crash::classify(code, diagnostics, &tail, &stack, startup, vendor));
+    // Use the same rule for the Play card and the launcher log, before
+    // falling back to generic access violation or paging file advice.
+    let message = match &crash {
+        Some(card) if matches!(card.id, "rtss-dlss-fg" | "gpu-wait" | "gpu-waited" | "watchdog" | "nvidia-driver") => {
+            card.message()
+        }
+        _ => diagnose_run(kind, code, diagnostics.panic.as_deref(), &tail),
+    };
     (message, startup, crash)
 }
 
@@ -97,30 +184,62 @@ pub(super) fn diagnose_panic(kind: Kind, code: Option<i32>, panic: &str) -> Stri
         at.push('…');
     }
     format!(
-        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (Logs → Open Logs Folder).",
+        "{} stopped on an internal VODKA error{code}: {at}. Update VODKA to the latest version; if it still happens, report it on GitHub with your logs (System → Logs → Open Logs Folder).",
         kind.label()
     )
 }
 
-/// Match only the last unhandled exception header, never a caller or a
-/// first-chance exception. The loader prints optional details after the site.
-pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
-    let header = lower.lines().rev().find_map(|line| {
+/// The last unhandled exception header (the one before it where that is the
+/// title's crash reporter): its code and, when it names one,
+/// its site `(module, offset)`. Never a caller, a first-chance exception or
+/// a quoted line. The loader prints optional details after the site, and
+/// registers, frames and title output after the header.
+pub(super) fn last_unhandled(lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
+    let mut headers = lower.lines().rev().filter_map(|line| {
         let line = line.trim();
-        line.strip_prefix("larp: ")
-            .unwrap_or(line)
-            .strip_prefix("unhandled exception ")
-    })?;
+        let line = line.strip_prefix("larp: ").unwrap_or(line);
+        Some((line, line.strip_prefix("unhandled exception ")?))
+    });
+    let (line, mut header) = headers.next()?;
+    if crash_reporter_breakpoint(line)
+        && let Some((_, fault)) = headers.find(|(line, _)| !crash_reporter_breakpoint(line))
+    {
+        header = fault;
+    }
     let (reported, location) = header.split_once(" at ")?;
-    if u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()? != code {
+    let code = u32::from_str_radix(reported.strip_prefix("0x")?, 16).ok()?;
+    let site = location.split_whitespace().next().and_then(|token| {
+        let (module, offset) = token.rsplit_once("+0x")?;
+        if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((module, u64::from_str_radix(offset, 16).ok()?))
+    });
+    Some((code, site))
+}
+
+/// Match only the last unhandled exception header, and only if it reported
+/// `code`.
+pub(super) fn fault_site(lower: &str, code: u32) -> Option<(&str, u64)> {
+    match last_unhandled(lower)? {
+        (reported, site) if reported == code => site,
+        _ => None,
+    }
+}
+
+/// A child that ends with 0xC0000409 (a fail-fast), or with 0x80000003 from
+/// the title's crash reporter ([`crash_reporter_breakpoint`]), after
+/// reporting an unhandled exception of another kind: that exception is the
+/// primary fault, the exit status only how the process ended. `lower` holds
+/// only this child's evidence (its stderr fault, or its own crash record).
+pub(super) fn primary_exception(exit: u32, lower: &str) -> Option<(u32, Option<(&str, u64)>)> {
+    // A breakpoint that nothing reported may be any: the fault before it
+    // explains only the crash reporter's.
+    let follows = exit == 0xC000_0409 || exit == BREAKPOINT && lower.lines().any(crash_reporter_breakpoint);
+    if !follows {
         return None;
     }
-    let token = location.split_whitespace().next()?;
-    let (module, offset) = token.rsplit_once("+0x")?;
-    if token.len() > 120 || module.is_empty() || !offset.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some((module, u64::from_str_radix(offset, 16).ok()?))
+    last_unhandled(lower).filter(|&(code, _)| code != exit)
 }
 
 pub(super) fn commit_failure(lower: &str) -> bool {
@@ -243,7 +362,7 @@ pub(super) fn diagnose_run(
                 .map(|(name, offset)| format!(" at {name}+0x{offset:x}"))
                 .unwrap_or_default();
             format!(
-                "{} stopped on an illegal instruction (0xC000001D){location}. Include your CPU model and launcher.log in the report (Logs → Open Logs Folder).",
+                "{} stopped on an illegal instruction (0xC000001D){location}. Include your CPU model and launcher.log in the report (System → Logs → Open Logs Folder).",
                 kind.label()
             )
         }
@@ -263,7 +382,7 @@ pub(super) fn diagnose_run(
             } else if module == "amdxc64.dll" {
                 "Crash (0xC0000005 in AMD shader compiler): Update your AMD Radeon driver, try Series S, and share launcher.log if the crash repeats.".into()
             } else if matches!(module, "nvwgf2umx.dll" | "sl.interposer.dll") || module.contains("mfgunlocker") {
-                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Built-in MFG-Unlocker or Frame Generation, and update your NVIDIA driver.".into()
+                "Crash (0xC0000005 in NVIDIA / Frame Gen driver): Try turning off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation, and update your NVIDIA driver.".into()
             } else if game_offset.is_some() {
                 if crate::platform::WRAPPED {
                     "Crash (0xC0000005 inside game code): Check free memory and verify the game files."
@@ -272,23 +391,31 @@ pub(super) fn diagnose_run(
                 }.into()
             } else {
                 if crate::platform::WRAPPED {
-                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker and check crashes.log in Logs."
+                    "Crash (0xC0000005 access violation): Try disabling Settings → Graphics → Frame generation → Unlock frame generation and check crashes.log via System → Logs → Open Logs Folder."
                 } else {
-                    "Crash (0xC0000005 access violation): Try disabling Built-in MFG-Unlocker in Settings -> Upscaling, ensure Windows pagefile is System Managed, and check crashes.log in Open Logs Folder."
+                    "Crash (0xC0000005 access violation): Try disabling Settings → Graphics → Frame generation → Unlock frame generation, ensure Windows pagefile is System Managed, and check crashes.log via System → Logs → Open Logs Folder."
                 }.into()
             }
         }
+        // Diagnose the fault itself. The card keeps both codes ([`crash::classify`]),
+        // and the message stays the one translated for that fault.
         0xC000_0409 => {
-            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (Logs → Open Logs Folder).", kind.label())
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
+            }
+            format!("{} stopped unexpectedly (0xC0000409). This code alone does not identify the cause. Check launcher.log for the last error (System → Logs → Open Logs Folder).", kind.label())
         }
         0x8000_0003 => {
+            if let Some((primary, _)) = primary_exception(hex, &lower) {
+                return diagnose_run(kind, Some(primary as i32), panic, crash_tail);
+            }
             if game_offset == Some(0x3e42541) {
                 "Game Assertion (0x80000003): Missing data\\ttdb\\graphics\\ttdb_graphics.ttpf in your game folder. Re-verify your game dump.".into()
             } else if matches!(game_offset, Some(0x2237178 | 0x2237320)) {
                 "Game Assertion (0x80000003): Missing or corrupted appdata0.rpf. Ensure game_scarlett_master.exe is in the same folder as your .rpf files.".into()
             } else if game_offset == Some(0x2219650) {
                 "Game assertion at +0x2219650 (0x80000003). If you use Native/DLAA on Series S, try Quality or Performance. Otherwise check crashes.log for details.".into()
-            } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1)) {
+            } else if matches!(game_offset, Some(0x1ce6e13 | 0x29defb1 | 0x1330a44 | 0x1330a4a)) {
                 "Game Assertion (0x80000003): Corrupted or truncated .rpf archive in your game folder. Re-copy your game files.".into()
             } else if matches!(game_offset, Some(0x2215c35 | 0x23cf683)) {
                 "30-Second Hang Watchdog (0x80000003): First-time shader/pipeline compile took over 30s. Simply click Play again — compiled shaders are already saved!".into()
@@ -340,10 +467,10 @@ pub(super) fn diagnose_cpp_exception(kind: Kind, crash_tail: &str) -> String {
         if crate::platform::WRAPPED {
             "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the runner and vkd3d-proton in System."
         } else {
-            "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK under Components in System."
+            "Direct3D 12 reported an invalid SDK configuration (0x887E0003). Check the Agility SDK in System → Runtimes."
         }
     } else {
-        "Update your GPU driver, try with Frame Generation and Built-in MFG-Unlocker off, and click Play again. If it keeps happening, report it on GitHub with your logs (Logs -> Open Logs Folder)."
+        "Update your GPU driver, try disabling frame generation and Settings → Graphics → Frame generation → Unlock frame generation, and click Play again. If it keeps happening, report it on GitHub with your logs (System → Logs → Open Logs Folder)."
     };
     message.push_str(hint);
     message
@@ -371,7 +498,7 @@ pub(super) fn cpp_specific_hint(lower: &str) -> Option<&'static str> {
         })
     } else if lower.contains("sl.") || lower.contains("mfgunlocker") || lower.contains("nvngx") {
         Some(
-            "It came from DLSS / Frame Generation: turn off Built-in MFG-Unlocker or Frame Generation and update your NVIDIA driver.",
+            "It came from DLSS / Frame Generation: turn off Settings → Graphics → Frame generation → Unlock frame generation or Frame Generation and update your NVIDIA driver.",
         )
     } else {
         None
@@ -391,4 +518,37 @@ fn guest_code(tail: &str) -> Option<i32> {
     (token.len() == 8)
         .then(|| u32::from_str_radix(token, 16).ok().map(|c| c as i32))
         .flatten()
+}
+
+#[cfg(test)]
+mod primary_tests {
+    use super::*;
+
+    #[test]
+    fn primary_exception_reads_only_the_last_unhandled_header() {
+        let av = "larp: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7 (read 0x444: unmapped)";
+        let tail = format!("{av}\n  rax 0x0\n  #0  nvwgf2umx.dll+0x460be7\n  title said: x\ncrash reporter: done");
+        assert_eq!(last_unhandled(&tail), Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7)))));
+        assert_eq!(primary_exception(0xc000_0409, &tail), Some((0xc000_0005, Some(("nvwgf2umx.dll", 0x460be7)))));
+        assert_eq!(fault_site(&tail, 0xc000_0409), None);
+        assert_eq!(fault_site(&tail, 0xc000_0005), Some(("nvwgf2umx.dll", 0x460be7)));
+        // Only a fail-fast exit defers to an exception of another code.
+        assert_eq!(primary_exception(0xc000_0005, &tail), None);
+        assert_eq!(primary_exception(101, &tail), None);
+        let own = "unhandled exception 0xc0000409 at vodka.exe+0x10";
+        assert_eq!(primary_exception(0xc000_0409, own), None);
+        // First-chance and quoted headers are never the fault.
+        for text in [
+            "larp: first-chance exception 0xc0000005 at nvwgf2umx.dll+0x460be7",
+            "  title said: unhandled exception 0xc0000005 at nvwgf2umx.dll+0x460be7",
+            "unhandled exception 0xzz at nvwgf2umx.dll+0x1",
+        ] {
+            assert_eq!(primary_exception(0xc000_0409, text), None, "{text}");
+        }
+        // A site the header does not name stays unknown, the code does not.
+        assert_eq!(
+            primary_exception(0xc000_0409, "unhandled exception 0xc0000005 at 0x7ff612340000"),
+            Some((0xc000_0005, None))
+        );
+    }
 }

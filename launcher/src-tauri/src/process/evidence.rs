@@ -31,10 +31,33 @@ pub(super) enum SdkFailure {
     Xdxr,
 }
 
+/// The seconds a wait for the graphics card had stood when the fault came, by
+/// the loader's report of that fault.
+pub(super) fn card_wait_at_fault(report: &str) -> Option<u64> {
+    report.lines().find_map(|line| {
+        let s = line.trim().strip_prefix("card wait under way: ")?;
+        s.strip_suffix(" s")?.parse().ok()
+    })
+}
+
 pub(super) fn archive_breakpoint(header: &str) -> bool {
     header
         .strip_prefix("larp: unhandled exception 0x80000003 at larp-image-")
         .and_then(|site| site.strip_suffix(".dll+0x4da6315"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The title's own crash reporter stops at this breakpoint, on its own
+/// thread, after another unhandled exception of the same process (#4901,
+/// #5072). That earlier exception is the fault; this one only follows it.
+/// Accepts the header with or without the loader's `larp: ` prefix.
+pub(super) fn crash_reporter_breakpoint(header: &str) -> bool {
+    let header = header.trim();
+    header
+        .strip_prefix("larp: ")
+        .unwrap_or(header)
+        .strip_prefix("unhandled exception 0x80000003 at larp-image-")
+        .and_then(|site| site.strip_suffix(".dll+0x22106e0"))
         .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
@@ -97,39 +120,200 @@ impl ArchiveFailure {
     }
 }
 
+/// Loader stack locations, separate from free-form title output. The loader
+/// numbers frames consecutively from zero, including raw (unmapped) PCs.
+#[derive(Default, Clone)]
+pub(super) struct FaultStack {
+    pub(super) frames: Vec<String>,
+    collecting: bool,
+}
+
+impl FaultStack {
+    pub(super) const LIMIT: usize = 8;
+
+    pub(super) fn from_record(record: &str) -> (Option<&str>, Self) {
+        let mut stack = Self::default();
+        let mut header = None;
+        for line in record.lines() {
+            let line = line.trim();
+            let text = line.strip_prefix("larp: ").unwrap_or(line);
+            if text.starts_with("unhandled exception ") {
+                if header.is_some() && crash_reporter_breakpoint(text) {
+                    break;
+                }
+                header = Some(text);
+                stack.frames.clear();
+                stack.collecting = true;
+            } else {
+                stack.observe(line);
+            }
+        }
+        (header, stack)
+    }
+
+    fn observe(&mut self, line: &str) {
+        let line = line.trim();
+        let header = line.strip_prefix("larp: ").unwrap_or(line);
+        if header.starts_with("first-chance exception ") || line.starts_with("title said:") {
+            self.collecting = false;
+            return;
+        }
+        if !self.collecting {
+            return;
+        }
+        let Some(frame) = line.strip_prefix('#') else {
+            // Once the stack starts, any non-frame line ends it so later dumps
+            // (such as LARP_STACKS thread traces) cannot append to a short stack.
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        };
+        let Some((index, location)) = frame.split_once(' ') else {
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        };
+        let location = location.trim_start();
+        if index.len() != 1
+            || index.parse::<usize>().ok() != Some(self.frames.len())
+            || location.len() > 120
+        {
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        }
+        let hex = if let Some((module, offset)) = location.split_once("+0x") {
+            if module.is_empty()
+                || !module
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            {
+                if !self.frames.is_empty() {
+                    self.collecting = false;
+                }
+                return;
+            }
+            offset
+        } else if let Some(address) = location.strip_prefix("0x") {
+            address
+        } else {
+            if !self.frames.is_empty() {
+                self.collecting = false;
+            }
+            return;
+        };
+        if (1..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            self.frames.push(location.to_owned());
+            self.collecting = self.frames.len() < Self::LIMIT;
+        } else if !self.frames.is_empty() {
+            self.collecting = false;
+        }
+    }
+
+    pub(super) fn rtss_dlss_fg(&self) -> bool {
+        self.frames.windows(3).any(|frames| {
+            frames
+                .iter()
+                .zip(["NvPresent64.dll", "RTSSHooks64.dll", "sl.dlss_g.dll"])
+                .all(|(location, dll)| {
+                    location
+                        .split_once('+')
+                        .is_some_and(|(module, _)| module.eq_ignore_ascii_case(dll))
+                })
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Diagnostics {
     /// The most recent Rust panic. Earlier panics may have been caught.
     pub(super) panic: Option<String>,
+    panic_thread: Option<(u64, u8)>,
+    before_abort: Option<String>,
     /// The latest runtime fault header and any following title output.
     pub(super) fault: Vec<String>,
+    pub(super) stack: FaultStack,
     pub(super) terminal: Option<StartupError>,
     pub(super) image_error: Option<crash::ImageError>,
+    pub(super) shader_pack_error: Option<String>,
     pub(super) terminal_backtrace: bool,
     pub(super) sdk: Option<SdkFailure>,
     pub(super) preparation: Preparation,
     pub(super) archive_failures: [Option<ArchiveFailure>; 2],
     pub(super) stderr_lines: u64,
     pub(super) archive_fault: Option<(Instant, &'static str)>,
+    /// The waits for the graphics card, by their numbers, that the log last
+    /// had as unfinished after most of the title's 30 seconds, and when.
+    card_waits: Vec<(u64, Instant)>,
 }
 
 impl Diagnostics {
+    // Rust can print a second panic from core when the first crosses an
+    // ABI boundary. Only join adjacent reports on the same numbered thread.
+    fn observe_panic(&mut self, line: &Line, lower: &str) {
+        if let Some(origin) = self.before_abort.take()
+            && lower.trim() == "panic in a function that cannot unwind"
+        {
+            self.panic = Some(origin);
+            self.panic_thread = None;
+            return;
+        }
+        let Some(at) = lower.find("panicked at ") else {
+            // Allow the panic message, Rust's backtrace hint and a blank line.
+            self.panic_thread = self
+                .panic_thread
+                .and_then(|(id, left)| left.checked_sub(1).map(|remaining| (id, remaining)));
+            return;
+        };
+        let thread = lower[..at]
+            .strip_prefix("thread '")
+            .and_then(|s| s.strip_suffix(") "))
+            .and_then(|s| s.rsplit_once("' ("))
+            .and_then(|(_, id)| id.parse::<u64>().ok());
+        let previous = self.panic.replace(line.text[at..].trim().to_owned());
+        if let (Some(id), Some((last, _))) = (thread, self.panic_thread)
+            && id == last
+            && lower[at..]
+                .replace('\\', "/")
+                .contains("/library/core/src/panicking.rs:")
+        {
+            self.before_abort = previous;
+        }
+        self.panic_thread = thread.map(|id| (id, 3));
+    }
+
     pub(super) fn observe(&mut self, kind: Kind, line: &Line, lower: &str) {
         if kind == Kind::Shaders {
             self.preparation.observe(line);
+            self.preparation.console_rejected |= rejected_console(lower);
         }
         // Faults and terminal errors only come from stderr. A delayed stdout
         // line must never replace them or hide a matching crash-file record.
         if line.source != "stderr" {
             return;
         }
-        if let Some(at) = lower.find("panicked at ") {
-            self.panic = Some(line.text[at..].trim().to_owned());
-        }
+        self.observe_panic(line, lower);
         let trimmed = lower.trim();
         let import_trap = kind == Kind::Play && trapped_import(&line.text).is_some();
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
-        if import_trap
+        // Keep the exception the title's crash reporter followed, not its
+        // own breakpoint. The archive pair is still consumed once.
+        let follows_fault = crash_reporter_breakpoint(trimmed)
+            && self.fault.first().is_some_and(|header| {
+                header.starts_with("unhandled exception ") && !crash_reporter_breakpoint(header)
+            });
+        if follows_fault {
+            self.archive_failures = Default::default();
+            // Its frames must not complete the stack of that exception.
+            self.stack.collecting = false;
+            // That it came is what lets its exit code defer to the fault.
+            if !self.fault.iter().any(|line| crash_reporter_breakpoint(line)) {
+                self.fault.push(line.text.trim().trim_start_matches("larp: ").to_owned());
+            }
+        } else if import_trap
             || trimmed.starts_with("larp: unhandled exception ")
             || gpu_failure
             || trimmed.starts_with("larp: windows commit limit reached")
@@ -165,6 +349,10 @@ impl Diagnostics {
                 _ => None,
             };
             self.fault.clear();
+            self.stack = FaultStack {
+                collecting: trimmed.starts_with("larp: unhandled exception "),
+                ..Default::default()
+            };
             // Keep log_crash headers identical on stderr and in the crash file.
             self.fault.push(if import_trap || gpu_failure {
                 line.text.clone()
@@ -179,15 +367,20 @@ impl Diagnostics {
                 self.sdk = Some(SdkFailure::Xdxr);
             }
             self.fault.push(line.text.trim().to_owned());
+        } else if self.stack.collecting && card_wait_at_fault(&line.text).is_some() {
+            self.fault.push(line.text.trim().to_owned());
         }
 
+        if self.stack.collecting {
+            self.stack.observe(&line.text);
+        }
         if trimmed.is_empty() {
             return;
         }
         // anyhow may append a backtrace to the final error. Only accept
         // its header after an actual terminal diagnostic, and only numbered
         // frames and source locations after that header. Later errors win.
-        if (self.terminal.is_some() || self.image_error.is_some())
+        if (self.terminal.is_some() || self.image_error.is_some() || self.shader_pack_error.is_some())
             && self.sdk.is_none()
             && lower == "stack backtrace:"
         {
@@ -205,6 +398,12 @@ impl Diagnostics {
         }
         self.terminal_backtrace = false;
         self.image_error = crash::ImageError::parse(trimmed);
+        // Keep the repair guidance in the status. The complete file list
+        // and local folder remain in the child's stderr in launcher.log.
+        self.shader_pack_error = line.text.strip_prefix("Error: ")
+            .filter(|message| message.starts_with("Incompatible lighting-tile shaders: "))
+            .and_then(|message| message.split_once(" Folder "))
+            .map(|(guidance, _)| guidance.to_owned());
         // A plain exit 1 must end with the diagnostic, not an earlier warning
         // or text quoted by the title. Tracing may prepend a UTC timestamp.
         let trace = trimmed
@@ -216,6 +415,7 @@ impl Diagnostics {
         if self.fault.is_empty() {
             self.observe_storage(trace);
         }
+        self.observe_card_wait(trace);
         // Older runtimes wrap a failed offline host in this generic error.
         // Only the immediately preceding host diagnostic identifies the SDK.
         if kind == Kind::Shaders
@@ -250,6 +450,43 @@ impl Diagnostics {
                 _ => None,
             }
         };
+    }
+
+    fn observe_card_wait(&mut self, trace: &str) {
+        const KEPT: usize = 16;
+        let Some(said) = trace.strip_prefix("warn larp_gpu::host::cardwait: card wait ") else {
+            return;
+        };
+        let number = |text: &str| text.split(' ').next()?.parse::<u64>().ok();
+        let ended = said
+            .strip_prefix("ended ")
+            .and_then(|fields| number(fields.rsplit_once(" wait=")?.1));
+        let unfinished = said.split_once(": ").and_then(|(wait, text)| {
+            let after = number(text.split_once(" not finished after ")?.1)?;
+            wait.parse::<u64>().ok().filter(|_| after >= 20)
+        });
+        // However long it took, a wait that ended did not stop the game. Its
+        // end may be written behind the fault, a wait seen first there came late.
+        let unfinished = unfinished.filter(|_| self.fault.is_empty());
+        if let Some(wait) = ended.or(unfinished) {
+            self.card_waits.retain(|&(other, _)| other != wait);
+        }
+        if let Some(wait) = unfinished {
+            if self.card_waits.len() == KEPT {
+                self.card_waits.remove(0);
+            }
+            self.card_waits.push((wait, Instant::now()));
+        }
+    }
+
+    /// Whether the log had a long wait for the graphics card, and not its end,
+    /// within the 30 seconds without a frame after which the title's watchdog
+    /// ends a run. The log can lose the end: only [`card_wait_at_fault`] tells
+    /// that the wait was still under way.
+    pub(super) fn waited_on_card(&self) -> bool {
+        self.card_waits
+            .iter()
+            .any(|(_, at)| at.elapsed() <= Duration::from_secs(30))
     }
 
     fn observe_storage(&mut self, trace: &str) {
