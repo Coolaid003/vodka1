@@ -120,7 +120,9 @@ const RULES: &[Rule] = &[
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, "The game crashed inside the NVIDIA driver. Other players reported the same address with driver 621.47. The cause is not known yet.", &["Turn off frame generation.", "Close overlays such as RTSS, MSI Afterburner and Discord.", "Try another NVIDIA driver version."]),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
-    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll" | "amd_fidelityfx_framegeneration_dx12.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    // Its own rule: the frame generation unlocker FRAME_GEN names is hidden on cards that are not NVIDIA.
+    Rule("fsr-frame-gen", |e| e.code == ACCESS && e.module == Some("amd_fidelityfx_framegeneration_dx12.dll"), Likely, "The crash occurred in a graphics driver or frame generation component.", &["Turn off frame generation.", SYSTEM]),
     Rule("mission-call", |e| e.script_fault == Some(0x3de5cea), Likely, "The game crashed while running a mission script.", &[BACK_UP_SAVES, "If this happened during the catering delivery, an earlier save may help. Load a save from before the previous mission, replay that mission, save, then restart the game."]),
     Rule("mission-read", |e| e.script_fault == Some(0x3de5030), Likely, "The game crashed while running a mission script.", &["Try the mission again.", BACK_UP_SAVES, "This crash seems more common on hard disks. One player got past it on an SSD. Try copying the game to an SSD and running it from there. Please include the crash log in your report.", LOGS]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
@@ -334,7 +336,9 @@ mod tests {
     fn fsr_frame_generation_faults_are_named_by_the_fault_site_only() {
         let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
         let crash = card(ACCESS, &[fault], Some(0x1002));
-        assert_eq!((crash.id, crash.confidence), ("frame-gen", Likely));
+        assert_eq!((crash.id, crash.confidence), ("fsr-frame-gen", Likely));
+        // The unlocker setting is NVIDIA only, so an AMD player must not be sent to it.
+        assert!(crash.next_steps.contains(&"Turn off frame generation.") && !crash.next_steps.contains(&FRAME_GEN), "{:?}", crash.next_steps);
         assert_eq!(crash.faulting_module.as_deref(), Some("amd_fidelityfx_framegeneration_dx12.dll"));
         // On the stack below another module it proves nothing.
         let other = "larp: unhandled exception 0xc0000005 at other.dll+0x10";
