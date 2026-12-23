@@ -108,7 +108,7 @@ const RULES: &[Rule] = &[
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("amd-compiler", |e| e.code == ACCESS && e.module == Some("amdxc64.dll"), Likely, "The crash occurred in the AMD shader compiler.", &[UPDATE, PROFILE]),
-    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
+    Rule("frame-gen", |e| e.code == ACCESS && matches!(e.module, Some("nvwgf2umx.dll" | "sl.interposer.dll" | "mfgunlocker.dll" | "amd_fidelityfx_framegeneration_dx12.dll")), Likely, "The crash occurred in a graphics driver or frame generation component.", &[FRAME_GEN, SYSTEM]),
     Rule("access", |e| e.code == ACCESS, Unknown, "The game tried to access invalid memory. The cause is unknown.", &[LOGS, SYSTEM]),
     Rule("instruction", |e| e.code == 0xc000_001d, Unknown, "The processor encountered an invalid instruction.", &[SYSTEM, "Include your CPU model in the report."]),
     Rule("breakpoint", |e| e.code == 0x8000_0003, Unknown, "The game stopped at a breakpoint or a failed internal check.", &[LOGS, VERIFY]),
@@ -266,6 +266,18 @@ mod tests {
             .id,
             "watchdog"
         );
+    }
+
+    #[test]
+    fn fsr_frame_generation_faults_are_named_by_the_fault_site_only() {
+        let fault = "larp: unhandled exception 0xc0000005 at amd_fidelityfx_framegeneration_dx12.dll+0x29ae (read 0x0)";
+        let crash = card(ACCESS, &[fault], Some(0x1002));
+        assert_eq!((crash.id, crash.confidence), ("frame-gen", Likely));
+        assert_eq!(crash.faulting_module.as_deref(), Some("amd_fidelityfx_framegeneration_dx12.dll"));
+        // On the stack below another module it proves nothing.
+        let other = "larp: unhandled exception 0xc0000005 at other.dll+0x10";
+        let stack = [other, "  #1  amd_fidelityfx_framegeneration_dx12.dll+0x29ae"];
+        assert_eq!(card(ACCESS, &stack, Some(0x1002)).id, "access");
     }
 
     #[test]
