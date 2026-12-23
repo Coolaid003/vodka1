@@ -45,11 +45,23 @@ fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
 
 /// Whether a card is discrete. NVIDIA never ships an integrated GPU. Intel's
 /// iGPU is always PCI device 00:02.0, so Arc cards elsewhere are discrete.
-/// AMD APUs cannot be told apart by PCI alone, so AMD counts as discrete:
-/// the worst case is no selection, never the wrong one. An Intel card with
-/// an unknown slot is treated the same way.
-fn is_discrete(vendor: u32, slot: &str) -> bool {
-    !(vendor == 0x8086 && slot.ends_with("00:02.0"))
+/// AMD APUs cannot be told apart by PCI alone, so amdgpu has to say it. An
+/// AMD card it says nothing about counts as discrete: the worst case is no
+/// selection, never the wrong one. An Intel card with an unknown slot is
+/// treated the same way.
+fn is_discrete(device: &Path, vendor: u32, slot: &str) -> bool {
+    match vendor {
+        0x8086 => !slot.ends_with("00:02.0"),
+        0x1002 => !is_amd_apu(device),
+        _ => true,
+    }
+}
+
+/// Whether amdgpu reports the metrics table of an APU. The table starts with
+/// its size (u16) and its format revision (u8): 1 for discrete cards, 2 and 3
+/// for APUs (`kgd_pp_interface.h`).
+fn is_amd_apu(device: &Path) -> bool {
+    fs::read(device.join("gpu_metrics")).is_ok_and(|table| matches!(table.get(2), Some(2 | 3)))
 }
 
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
@@ -149,7 +161,7 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
                 .to_owned(),
             Some(vendor),
             vram,
-            is_discrete(vendor, slot),
+            is_discrete(&device, vendor, slot),
         ));
     }
     inventory.count = cards.len();
@@ -397,5 +409,44 @@ fn selection_across_igpu_and_dgpu_combinations() {
         let mut hw = empty_hardware();
         describe(&mut hw, t.path(), "");
         assert_eq!(hw.vendor_id, want, "{cards:?}");
+    }
+}
+
+#[test]
+fn an_amd_apu_does_not_hide_the_only_discrete_card() {
+    // gpu_metrics headers: v2.1 (Ryzen 7000 desktop), v3.0 and v1.3.
+    const RAPHAEL: &[u8] = &[0x80, 0x00, 2, 1];
+    const STRIX: &[u8] = &[0x08, 0x01, 3, 0];
+    const CARD: &[u8] = &[0x78, 0x00, 1, 3];
+    const NV: (&str, &[u8]) = ("PCI_ID=10DE:2504\nPCI_SLOT_NAME=0000:01:00.0\n", &[]);
+    let amd = |table| ("PCI_ID=1002:164E\nPCI_SLOT_NAME=0000:0e:00.0\n", table);
+    for (cards, want) in [
+        (&[amd(RAPHAEL), NV][..], Some(0x10de)),
+        (&[amd(STRIX), NV], Some(0x10de)),
+        (&[amd(RAPHAEL)], Some(0x1002)),
+        (&[amd(RAPHAEL), amd(CARD)], Some(0x1002)),
+        // Not known to be an APU: still no guess.
+        (&[amd(CARD), NV], None),
+        (&[amd(&[]), NV], None),
+        (&[amd(&RAPHAEL[..2]), NV], None),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        for (i, (uevent, table)) in cards.iter().enumerate() {
+            let d = t.path().join(format!("sys/class/drm/card{i}/device"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("uevent"), uevent).unwrap();
+            fs::write(d.join("gpu_metrics"), table).unwrap();
+        }
+        let mut hw = empty_hardware();
+        describe(
+            &mut hw,
+            t.path(),
+            "00000000:01:00.0, NVIDIA GeForce RTX 3060, 12288",
+        );
+        assert_eq!(hw.vendor_id, want, "{cards:?}");
+        if want == Some(0x10de) {
+            assert_eq!(hw.arch, "ampere");
+            assert_eq!(hw.vram_bytes, Some(12288 * 1024 * 1024));
+        }
     }
 }
