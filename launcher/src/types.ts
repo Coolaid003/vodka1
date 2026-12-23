@@ -13,16 +13,17 @@ export type Language =
   | 'it'
   | 'pl'
   | 'tr'
+  | 'ja'
   | 'ko'
-export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
+export type Tab = 'Play' | 'Settings' | 'Benchmark' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
-export type SettingsTab = 'graphics' | 'upscaling' | 'quality' | 'effects' | 'keybinds' | 'controller' | 'game' | 'folders' | 'advanced' | 'experimental'
+export type SettingsTab = 'graphics' | 'display' | 'controls' | 'game' | 'launcher' | 'advanced' | 'experimental' | 'keybinds' | 'version'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'
 export type AutoCenterMode = 'auto' | 'off' | 'on'
 export type LogFilter = 'all' | 'game' | 'shaders' | 'launcher' | 'problems'
-export type PresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk' | 'ink'
-export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'zinc' | 'chalk'
+export type BackendPresetId = 'ember' | 'obsidian' | 'paper' | 'vice' | 'ocean' | 'leonida' | 'zinc' | 'chalk'
+export type PresetId = BackendPresetId | 'ink'
 
 export interface Paths {
   gameDir: string
@@ -50,17 +51,21 @@ export interface LaunchOptions {
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
-  perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
+  autoRuntimes: boolean
   gameLanguage: string
   ultrawide: boolean
   disableNativeMods: boolean
+  noLetterbox: boolean
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  steadierSound: boolean
   weatherFix: boolean
+  rainFix: boolean
   gpuCrashDiagnostics: boolean
+  gpuCrashAuto: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -113,9 +118,12 @@ export interface PlatformFacts {
 
 export interface Config {
   linux?: LinuxOptions
+  rainFixDefaultV090: boolean
   rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
+  activeProfile: string
+  profiles: Record<string, { launch: LaunchOptions; settings: Values }>
   theme: Theme
   language: Language
 }
@@ -128,6 +136,18 @@ export interface Definition {
   defaultDetail: string | null
   advanced: boolean
   launchOnly: boolean
+}
+
+export interface CoreMismatch {
+  launcherBuild: string
+  selectedBuild: string
+  selected: string
+  bundled: string | null
+}
+
+export interface RuntimeStatus {
+  packages: Package[]
+  mismatch: CoreMismatch | null
 }
 
 export interface Bootstrap {
@@ -165,9 +185,14 @@ export interface UpdateProgress {
 }
 
 export interface Hardware {
+  displayWidth?: number
+  displayHeight?: number
+  arch: 'turing' | 'ampere' | 'ada' | 'blackwell' | 'rdna2' | 'rdna3' | 'rdna4' | 'arc' | 'unknown'
   gpu: string | null
   vendorId: number | null
   vramBytes: number | null
+  driverVersion?: string
+  additionalAdapters?: { gpu: string, vramBytes: number, driverVersion?: string }[]
   logicalCores: number
   os: string
 }
@@ -230,6 +255,8 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  aircraftBumperYaw: boolean
+  aircraftTenkeyless: boolean
   autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
@@ -250,11 +277,53 @@ export interface SetupCheck {
   fix?: string | null
   admin: boolean
   reboot: boolean
+  /** Label of a button that opens the exact preview of a reversible change. */
+  review?: string | null
+  /** VODKA's earlier change is still in place and can be undone. */
+  restore?: boolean
+  /** A change waits for a restart of Windows. */
+  pendingRestart?: boolean
+  /** Key of the manual steps for this row. */
+  guide?: string | null
+}
+
+export interface PagefilePreview {
+  token: string
+  kind: 'append' | 'convert' | 'restore'
+  target: string
+  targetFreeGb: string | null
+  /** `null`: the registry value does not exist. */
+  before: string[] | null
+  after: string[] | null
+  changed: number[]
+  notes: string[]
+}
+
+export interface DxrPreview {
+  token: string
+  kind: 'apply' | 'restore'
+  app: string
+  exe: string
+  profile: string
+  prior: 'localOff' | 'inherited'
+}
+
+export type SetupPreview = PagefilePreview | DxrPreview
+
+export interface SetupOutcome {
+  outcome: string
+  code: number | null
 }
 
 export interface SaveSource {
   dataDir: string
   label: string
+  /** Only those the game shows. */
   slots: number
+  otherProfiles: number
   newest: number
+  /** The folder in use has no saves that an import would replace. */
+  importable: boolean
+  /** False for a folder used before on a network or removable drive. */
+  checked: boolean
 }

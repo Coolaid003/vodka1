@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-fn tk(bytes: &[u8], mut config: Config) -> Result<Config> {
+fn parse_legacy_settings(bytes: &[u8], mut config: Config) -> Result<Config> {
     let json: serde_json::Value = serde_json::from_slice(bytes)?;
     let obj = json.as_object().context("Expected a settings object")?;
     let read = |key: &str| -> Result<Option<&str>> {
@@ -126,12 +126,13 @@ pub(crate) fn prior(base: &Path) -> Result<Option<Config>> {
         let mut c = if path.ends_with("launcher.json") {
             let mut defaults = initial(base);
             // Start with blank paths so populate can distinguish inherited
-            // values from explicit Tk paths, even when the paths coincide.
+            // values from explicit saved paths, even when the paths coincide.
             defaults.paths = Default::default();
             defaults.linux.game_file.clear();
-            tk(&bytes, defaults)?
+            parse_legacy_settings(&bytes, defaults)?
         } else {
-            let c: Config = serde_json::from_slice(&bytes)?;
+            let mut c: Config = serde_json::from_slice(&bytes)?;
+            c.migrate_rain_fix();
             c.validate()?;
             c
         };
@@ -151,11 +152,13 @@ pub(crate) fn prior(base: &Path) -> Result<Option<Config>> {
 }
 pub(crate) fn accept(base: &Path, import: bool) -> Result<Config> {
     ensure!(candidate(base)?.is_some(), "No pending settings import");
-    let c = if import {
+    let mut c = if import {
         prior(base)?.context("No settings to import")?
     } else {
         initial(base)
     };
+    c.migrate_overlay();
+    c.migrate_profiles();
     c.save(base)?;
     Ok(c)
 }
@@ -172,7 +175,12 @@ mod tests {
     use super::*;
     #[test]
     fn schema_and_exact_scale() {
-        let c=tk(br#"{"upscaler_scale":"Quality","frame_generation":"Inherit","runner":"Wine","console":"Series X","mode":"Balanced","fsr":"~/custom","future":true}"#,Config::default()).unwrap();
+        let c = parse_legacy_settings(
+            br#"{"upscaler_scale":"Quality","frame_generation":"Inherit","runner":"Wine",
+                "console":"Series X","mode":"Balanced","fsr":"~/custom","future":true}"#,
+            Config::default(),
+        )
+        .unwrap();
         assert_eq!(c.linux.runner, Runner::Wine);
         assert_eq!(c.launch.console, "series-x");
         assert_eq!(c.launch.prepare_mode, "balanced");
@@ -188,7 +196,91 @@ mod tests {
             "null",
             "[",
         ] {
-            assert!(tk(bad.as_bytes(), Config::default()).is_err());
+            assert!(parse_legacy_settings(bad.as_bytes(), Config::default()).is_err());
         }
+    }
+
+    #[test]
+    fn maps_all_paths_and_rejects_control_characters() {
+        let c = parse_legacy_settings(
+            br#"{
+                "game":"/games/title",
+                "data":"/data/vodka",
+                "cache":"/cache/vodka",
+                "wine":"/usr/bin/wine",
+                "proton":"/opt/ge-proton",
+                "fsr":"/opt/fsr",
+                "wine_prefix":"/pfx/wine",
+                "proton_prefix":"/pfx/proton",
+                "resolution":"1920x1080",
+                "frame_rate":"60",
+                "display_mode":"Borderless",
+                "upscaler":"DLSS"
+            }"#,
+            Config::default(),
+        )
+        .unwrap();
+        assert_eq!(c.paths.game_dir, Path::new("/games/title"));
+        assert_eq!(c.paths.data_dir, Path::new("/data/vodka"));
+        assert_eq!(c.paths.cache_dir, Path::new("/cache/vodka"));
+        assert_eq!(c.linux.wine, Path::new("/usr/bin/wine"));
+        assert_eq!(c.linux.proton, Path::new("/opt/ge-proton"));
+        assert_eq!(c.linux.fsr, Path::new("/opt/fsr"));
+        assert_eq!(c.linux.wine_prefix, Path::new("/pfx/wine"));
+        assert_eq!(c.linux.proton_prefix, Path::new("/pfx/proton"));
+        assert_eq!(c.launch.resolution, "1920x1080");
+        assert_eq!(
+            c.linux.pins.get("frame_rate").map(String::as_str),
+            Some("60")
+        );
+        assert_eq!(
+            c.linux.pins.get("display_mode").map(String::as_str),
+            Some("borderless")
+        );
+        assert_eq!(
+            c.linux.pins.get("upscaler").map(String::as_str),
+            Some("dlss")
+        );
+
+        for key in [
+            "game",
+            "data",
+            "cache",
+            "wine",
+            "proton",
+            "fsr",
+            "wine_prefix",
+            "proton_prefix",
+        ] {
+            for bad_char in [r"\n", r"\r", r"\u0000"] {
+                let payload = format!(r#"{{"{key}":"/path/{bad_char}bad"}}"#);
+                let err = parse_legacy_settings(payload.as_bytes(), Config::default())
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains(&format!("Invalid setting for {key}")), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn inherit_resolution_preserves_default_and_candidate_skips_valid_saved_config() {
+        let mut initial_cfg = Config::default();
+        initial_cfg.launch.resolution = "2560x1440".into();
+        let c = parse_legacy_settings(br#"{"resolution":"Inherit"}"#, initial_cfg).unwrap();
+        assert_eq!(c.launch.resolution, "2560x1440");
+
+        let tmp = tempfile::tempdir().unwrap();
+        Config::default().save(tmp.path()).unwrap();
+        assert_eq!(candidate(tmp.path()).unwrap(), None);
+
+        let mut invalid = Config::default();
+        invalid.launch.console = "invalid-console".into();
+        fs::write(
+            tmp.path().join("launcher-config.json"),
+            serde_json::to_vec(&invalid).unwrap(),
+        )
+        .unwrap();
+        let err = candidate(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("Repair"), "{err}");
     }
 }

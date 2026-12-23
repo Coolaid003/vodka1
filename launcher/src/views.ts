@@ -1,3 +1,5 @@
+import { type Paths } from './types'
+
 type Page = {
   render(): string
   restoreFocus?: boolean
@@ -9,7 +11,9 @@ type Page = {
 // without importing the shell or depending on another page's implementation.
 type Views = {
   renderPane(): void
+  refreshProfileControls(): void
   updateChrome(): void
+  changePath(key: keyof Paths | 'mfgUnlocker', value: string, allowed?: () => boolean): Promise<boolean>
   updateTopbarLiveChip(): void
   updateQuickGraphics(): void
   updateFactsBar(): void

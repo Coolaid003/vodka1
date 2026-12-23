@@ -1,9 +1,9 @@
 import { copyDiagnostics, reportIssue, type DiagnosticLogLine, type DiagnosticStatus } from '../api/diagnostics'
 import { backendText } from '../backend-text'
-import { icons, launchFields } from '../controls'
+import { defaultUpscalerMode, icons, launchFields } from '../controls'
 import { flashCopied, setNotice } from '../feedback'
 import { t } from '../i18n'
-import { el, isBulkSetupFix, settingValue, tx } from '../render'
+import { el, isBulkSetupFix, larpRootDir, settingValue, shaderFolderIssue, tx } from '../render'
 import { state, type NoticeAction } from '../state'
 import { type ProcessStatus } from '../types'
 import { esc, renderChoices, renderSwitch } from '../ui'
@@ -51,6 +51,21 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
       actions: total === 0 ? [{ label: 'Choose Folder', action: 'notice-pick-game', primary: true }, logs] : [logs],
     }
   }
+  if (raw.startsWith('Incompatible lighting-tile shaders: ')) {
+    const custom = state.config.paths.shaderReplace
+    const root = larpRootDir()
+    // On Linux an environment variable can select another folder.
+    const issue = shaderFolderIssue()
+    const folder = custom || (root && !state.config.linux && root + (root.includes('\\') ? '\\' : '/') + 'shader-replace')
+    return {
+      text: backendText(raw) + (folder ? ' ' + t('Shader folder in use: {0}', folder) : issue ? ' ' + backendText(issue.detail) : ''),
+      actions: issue?.fix
+        ? [{ label: 'Use bundled shaders', action: 'setup-shader-folder', primary: true }, logs]
+        : custom
+          ? [{ label: 'Open System', action: 'notice-open-setup', primary: true }, logs]
+          : [{ ...logs, primary: true }],
+    }
+  }
   // Refine the backend's diagnosis, never a code embedded in a panic or quoted game output.
   // In particular, 0xC0000409 alone says nothing about VRAM (#216).
   const isPagefileOom = /^Windows ran out of virtual memory \/ pagefile/i.test(raw)
@@ -83,11 +98,11 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
 
   if (isPagefileOom) {
     const pf = state.setupChecks.find(c => c.id === 'pagefile')
-    if (pf?.fix) {
+    if (pf?.review) {
       return {
-        text: t('Windows ran out of virtual memory (os error 1455). {0} Click below to set your pagefile to System Managed, then restart Windows.', backendText(pf.detail)),
+        text: t('Windows ran out of virtual memory (os error 1455). {0} Review the suggested pagefile change below, then restart Windows.', backendText(pf.detail)),
         actions: [
-          { label: 'Set Pagefile to System Managed', action: 'setup-pagefile', primary: true },
+          { label: 'Review pagefile fix', action: 'setup-pagefile', primary: true },
           { label: 'Open System', action: 'notice-open-setup' },
           { label: 'Open Logs Folder', action: 'open-logs' },
         ],
@@ -122,8 +137,9 @@ function refineFailureNotice({ kind, message: raw, startupError, total }: Proces
     if (tex === 'default' || tex === 'full' || tex === '0') tips.push(t('lower Texture Detail (-1 or -2)'))
     const fg = String(settingValue('frame_generation') ?? 'off').toLowerCase()
     if (fg !== 'off' && fg !== 'default' && fg !== '0') tips.push(t('try Frame Generation Off'))
-    const mode = String(settingValue('upscaler_mode') ?? '').toLowerCase()
-    if (mode === 'native' || mode === 'ultra quality' || mode === 'quality') {
+    const requested = settingValue('upscaler_mode')
+    const mode = requested === 'default' ? defaultUpscalerMode(state.config.launch.console) : requested
+    if (settingValue('upscaler') !== 'off' && ['native', 'ultra quality', 'quality'].includes(mode)) {
       tips.push(t('lower Upscaler Mode to Balanced or Performance'))
     }
     if (state.config.launch.console === 'series-x') {
@@ -176,7 +192,7 @@ let pendingFrame: number | undefined
 
 function renderLogActions(): string {
   return `<div class="console-actions log-header-actions">
-    <button type="button" class="btn sm primary" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
+    <button type="button" class="btn sm" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy diagnostics')}</span></button>
     <button type="button" class="btn sm" data-action="open-logs">${icons.folder}<span>${tx('Open Logs Folder')}</span></button>
   </div>`
 }
@@ -262,6 +278,18 @@ function createLogRowElement(line: StoredLogLine, highlights?: RegExp): HTMLDivE
 
 function appendLogs(batch: DiagnosticLogLine[], timestamp: string): void {
   logBuffer.append(batch, timestamp)
+  // Adapted from https://git.gtahub.st/joshdude/PengVIn (GPL-3.0-or-later),
+  // 988fe7da and 92932246. Normalize complete CSI controls once on ingestion
+  // so search, highlighting and copy share identical text even for older hosts.
+  const lines = logBuffer.lines
+  for (let i = Math.max(0, lines.length - batch.length); i < lines.length; i++) {
+    const line = lines[i]
+    if (/[\x1b\x9b]/.test(line.text)) {
+      const suffix = line.text.endsWith(' [truncated]') ? ' [truncated]' : ''
+      const body = line.text.slice(0, line.text.length - suffix.length)
+      line.text = body.replace(/(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]/g, '') + suffix
+    }
+  }
   if (state.tab !== 'Logs' || pendingFrame !== undefined) return
   pendingFrame = requestAnimationFrame(() => {
     pendingFrame = undefined
