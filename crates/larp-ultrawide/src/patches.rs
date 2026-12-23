@@ -465,10 +465,12 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
             p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
         }
     }
-    let cave = fit_cave();
-    p.push((FIT_CAVE, vec![0; cave.len()], cave));
-    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
-    p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    if !o.stretched_ui {
+        let cave = fit_cave();
+        p.push((FIT_CAVE, vec![0; cave.len()], cave));
+        let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
+        p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    }
     if !o.loading_fill {
         p.extend(loading_art());
     }
@@ -1402,6 +1404,13 @@ mod tests {
         let o = crate::options::Options { res: Some((3440, 1440)), ..Default::default() };
         let p = super::memory_only(&o, None, None);
         assert!(p.iter().any(|(at, old, new)| *at == super::FIT_HOOK && *old == super::hex("e8497d51ff") && new[0] == 0xe8));
+    }
+
+    #[test]
+    fn full_screen_ui_can_stay_the_games_own() {
+        let o = |stretched_ui| crate::options::Options { res: Some((5120, 1440)), stretched_ui, ..Default::default() };
+        let hooked = |stretched| super::memory_only(&o(stretched), None, None).iter().any(|p| p.0 == super::FIT_HOOK || p.0 == super::FIT_CAVE);
+        assert!(hooked(false) && !hooked(true));
     }
 
     #[test]

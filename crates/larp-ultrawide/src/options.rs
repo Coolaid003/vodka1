@@ -8,7 +8,7 @@ const HEADER: &str = "// GTA VI ultrawide options for VIctory. Edit, save, then 
 ";
 
 /// (first key, text): one block per option, so an older file can be topped up with the ones it lacks.
-const BLOCKS: [(&str, &str); 10] = [
+const BLOCKS: [(&str, &str); 11] = [
     ("auto_res", "
 // Automatic resolution: true = while res_x and res_y below are empty, use the monitor's own resolution (the HUD
 // and menus scale to it). false or empty = off (the game keeps its own resolution).
@@ -47,6 +47,11 @@ hud_scale =
 // Loading screen artwork on screens that are not 16:9. fit = the whole picture with black bars at the sides,
 // fill = the game's own way (zoomed to fill the screen, top and bottom cut off). Empty = fit.
 loading_art = fit
+"),
+    ("full_screen_ui", "
+// Full-screen messages and pages (\"LOAD SAVED GAME?\", in-game laptops) on screens wider than 16:9. fit = keep the
+// shape of their text, game = the game's own way (try it if a laptop's page sits at one side). Empty = fit.
+full_screen_ui = fit
 "),
     ("disable_upscaling", "
 // Turn off upscaling so the game renders at full native resolution (sharper, heavier on the GPU):
@@ -154,6 +159,8 @@ pub struct Options {
     pub borderless: Borderless,
     /// Loading screen art zoomed to fill the screen (the game's own way) instead of fitted with bars.
     pub loading_fill: bool,
+    /// Full-screen canvases stretched to the screen (the game's own way) instead of widened first.
+    pub stretched_ui: bool,
     /// VODKA sizes the back-buffer block, render-target heaps and page pool at stock-byte-checked sites.
     /// Leave those sites alone for its Resolution option and for ini settings its pools cover.
     pub hosted: bool,
@@ -299,7 +306,16 @@ fn parse(text: &str) -> Options {
             false
         }
     };
-    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, hosted: false }
+    let stretched_ui = match value(text, "full_screen_ui").map(|v| v.to_ascii_lowercase()) {
+        None => false,
+        Some(v) if v == "fit" => false,
+        Some(v) if v == "game" => true,
+        Some(v) => {
+            eprintln!("uw: full_screen_ui = {v} is not fit or game; fit used");
+            false
+        }
+    };
+    Options { res, auto_res, fov, hud_scale, disable_upscaling, ignore_gamever, borderless, loading_fill, stretched_ui, hosted: false }
 }
 
 #[cfg(test)]
@@ -326,6 +342,7 @@ mod tests {
         assert_eq!(parse("disable_fsr = true\n").disable_upscaling, DisableUpscaling::Full);
         assert_eq!(parse("disable_fsr =\n").disable_upscaling, DisableUpscaling::Off);
         assert!(!parse("auto_res =\n").auto_res && !parse("auto_res = false\n").auto_res);
+        assert!(!o.stretched_ui && parse("full_screen_ui = game\n").stretched_ui && !parse("full_screen_ui = x\n").stretched_ui);
         assert!(!o.ignore_gamever && parse("ignore_gamever = true\n").ignore_gamever);
     }
 
