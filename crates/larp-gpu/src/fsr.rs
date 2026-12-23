@@ -344,6 +344,7 @@ fn with_dispatch_resources<T, R>(
     resolve: impl FnMut(usize) -> Option<T>,
     tracked: impl Fn(usize) -> bool,
     mut transition: impl FnMut(usize, u32, u32),
+    flush: impl FnOnce(),
     record: impl FnOnce([Option<T>; 7], [u32; 7]) -> R,
 ) -> R {
     let host: [_; 7] = std::array::from_fn(resolve);
@@ -355,6 +356,9 @@ fn with_dispatch_resources<T, R>(
             stated[i] = need;
         }
     }
+    // `transition` may only queue its barrier on the list. The runtime records
+    // on the native list and cannot see a queued one.
+    flush();
     let result = record(host, stated);
     // Restore exactly the layouts we changed, even for a skipped or failed dispatch.
     for i in (0..7).rev() {
@@ -409,6 +413,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             },
             |i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some(),
             |i, from, to| crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to),
+            || list.flush_pending_barriers(),
             |host, stated| {
                 let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
                 if missing.is_empty() {
@@ -551,6 +556,7 @@ mod dispatch_tests {
     #[test]
     fn both_mask_alias_copies_precede_transitions_and_failure_restores_in_reverse() {
         let events = RefCell::new(Vec::new());
+        let flushed = std::cell::Cell::new(0);
         let result = with_dispatch_resources(
             [UAV, READ, READ, READ, UAV, UAV, READ],
             |i| {
@@ -562,10 +568,13 @@ mod dispatch_tests {
             },
             |_| true,
             |i, from, to| events.borrow_mut().push((i, from, to)),
+            || flushed.set(events.borrow().len()),
             |host, stated| {
                 assert_eq!(host, std::array::from_fn(Some));
                 assert_eq!(stated, [READ, READ, READ, READ, READ, READ, UAV]);
                 assert_eq!(events.borrow().len(), 4);
+                // Every transition is on the native list before the runtime records.
+                assert_eq!(flushed.get(), 4);
                 ffx::ERROR
             },
         );
@@ -577,6 +586,17 @@ mod dispatch_tests {
         ]);
     }
 
+    // The runtime's passes need a card-times mark of their own, open before
+    // `ffxDispatch` records them.
+    #[test]
+    fn the_upscale_is_marked_right_before_the_runtime_records_it() {
+        let source = include_str!("fsr.rs").split("mod dispatch_tests").next().unwrap();
+        let mark = source.find("cardzones::own(list, \"layer: upscaler (FSR)\")").expect("no mark");
+        let dispatch = source.find("(api.dispatch)(handle").expect("no dispatch");
+        assert!(mark < dispatch);
+        assert!(source[..mark].contains("list.flush_pending_barriers()"));
+    }
+
     #[test]
     fn unresolved_optional_inputs_and_untracked_resources_are_never_moved() {
         let mut moved = Vec::new();
@@ -585,6 +605,7 @@ mod dispatch_tests {
             |i| (!matches!(i, 3 | 5)).then_some(i),
             |i| i != 4,
             |i, _, _| moved.push(i),
+            || {},
             |host, stated| {
                 assert_eq!(&host[3..6], &[None, Some(4), None]);
                 assert_eq!(&stated[3..6], &[UAV; 3]);
