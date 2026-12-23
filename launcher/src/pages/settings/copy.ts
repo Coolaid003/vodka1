@@ -41,6 +41,13 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 2, VRAM: 2 },
     tag: 'Beta',
   },
+  raw_reflections: {
+    label: 'Raw reflections',
+    description:
+      'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
+    impact: { GPU: 2, VRAM: 1 },
+    tag: 'Beta',
+  },
   frame_generation: {
     label: 'Frame generation',
     description:
@@ -55,7 +62,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   useMfgUnlocker: {
     label: 'Unlock frame generation',
     description:
-      'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it. On RTX 20 and 30 series it loads with the game, so you can turn on DLSS Frame Generation in F10 without a restart. If openNR (DLSS 5) is on, it loads only when DLSS Frame Generation is already selected. Otherwise, switching to DLSS Frame Generation needs a restart.',
+      'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
   },
   reflex: {
     label: 'NVIDIA Reflex',
@@ -74,6 +81,19 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Texture quality',
     description: 'Lower this if you run out of VRAM. Each step halves texture resolution.',
     impact: { VRAM: 3 },
+  },
+  texture_sharpness: {
+    label: 'Texture sharpness',
+    description: 'Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers. Off looks blurrier.',
+  },
+  anisotropic_filtering: {
+    label: '16x anisotropic filtering',
+    description: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
+  },
+  full_reflections: {
+    label: 'Full-detail reflections',
+    description: 'Reflections in water and glass look sharper. Costs some FPS.',
+    impact: { GPU: 2 },
   },
   draw_scale: {
     label: 'Draw distance',
@@ -117,11 +137,24 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Neural Rendering resolution',
     description: 'Lower values raise the frame rate, with softer lighting detail.',
   },
+  neural_rendering_passes: { label: 'Neural Rendering passes', impact: { GPU: 3, VRAM: 3 } },
+  neural_rendering_style: { label: 'Neural Rendering style' },
+  neural_rendering_strength: { label: 'Neural Rendering strength' },
+  neural_rendering_detail: { label: 'Neural Rendering detail' },
+  neural_rendering_local_tone: { label: 'Neural Rendering local tone' },
+  neural_rendering_skin_detail: { label: 'Neural Rendering skin detail' },
+  neural_rendering_auto_mask: { label: 'Neural Rendering auto mask' },
+  neural_rendering_preset: { label: 'Neural Rendering preset' },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
+  aspectRatio: { label: 'Aspect ratio' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {
-    label: 'Ultrawide',
-    description: 'Fills 21:9 and wider displays instead of adding black bars.',
+    label: 'Ultrawide options (uw-options.ini)',
+    description: 'Native display size with FOV/HUD options from uw-options.ini. Applies with Resolution set to Auto.',
+  },
+  noLetterbox: {
+    label: 'Remove letterboxing',
+    description: 'Removes the black bars at the top and bottom of cutscenes and the idle camera.',
   },
   vsync: {
     label: 'VSync',
@@ -132,6 +165,11 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Frame rate limit',
     description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.',
     impact: { CPU: 2 },
+  },
+  frame_pacing: {
+    label: 'Smooth frame pacing',
+    description: 'Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.',
+    impact: { Latency: 1 },
   },
   gamma: { label: 'Gamma', description: 'Adjusts mid-tone brightness in SDR. Higher values look darker.' },
   hdr: { label: 'HDR', description: 'Turn on HDR in Windows display settings first.' },
@@ -145,8 +183,11 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
-  perfOverlay: { label: 'Performance overlay' },
+  perf_overlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
+  menu_key: { label: 'Settings menu key' },
+  first_person_key: { label: 'First-person key' },
+  panel_key: { label: 'Performance overlay key' },
   perf_alerts: { label: 'Performance alerts' },
   hidePipelineBanner: {
     label: 'Shader progress bar',
@@ -221,9 +262,13 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Plays on foot and in vehicles from first person. F7 switches views in game.',
   },
   first_person_fov: { label: 'First-person field of view' },
+  steadierSound: {
+    label: 'Steadier sound',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
+  },
   weatherFix: {
     label: 'Dynamic weather fix',
-    description: 'Turn on if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     tag: 'Beta',
   },
   rain_fix: {
@@ -301,10 +346,14 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
-  cardBudget: { label: 'VRAM limit', description: 'How much VRAM the game may use.' },
+  gpuCrashAuto: {
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
+  },
+  cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {
     label: 'Texture streaming budget',
-    description: 'Limits memory for streamed textures. Auto gives the best quality.',
+    description: 'Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.',
   },
   keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {

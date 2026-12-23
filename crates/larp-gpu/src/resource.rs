@@ -18,7 +18,10 @@ use crate::object::{
     guid,
 };
 
+mod idle;
 mod texture_at_cache;
+
+pub(crate) use idle::{idle_low, priority_counts, residency_tick};
 
 /// The interfaces every device child also answers for.
 pub(crate) const PAGEABLE_IIDS: [Iid; 3] = [
@@ -497,6 +500,7 @@ impl Twin {
             }
             let texture = texture?;
             crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+            crate::residency::committed_target(&host.device, &texture);
             crate::host::name(&texture, || {
                 format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
             });
@@ -629,6 +633,7 @@ fn twin_texture(
         return None;
     };
     crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    crate::residency::committed_target(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });
@@ -741,10 +746,39 @@ mod twin_tests {
 
     #[test]
     #[ignore = "requires an isolated D3D12 device"]
+    fn a_slot_lets_a_released_target_go_once_cleared() {
+        crate::host::host().expect("D3D12 device");
+        let others = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource| crate::host::references(texture) - 1;
+        let heap = crate::descriptor::test_view_heap();
+        let slots = heap.host().unwrap();
+        for (width, height, flags, cleared) in [(8192, 4096, 5, 1), (4, 4, 0, 0)] {
+            let memory = [0u8; 256];
+            // The target's 128 MB are enough for a clearing by themselves.
+            let desc = ResourceDesc { width, height, flags, ..depth(28) };
+            let r = new_address_resource(memory.as_ptr() as u64, desc, 0, std::ptr::null());
+            let this = std::ptr::from_ref(&*r).cast();
+            let mut record = [0u64; 4];
+            let handle = record.as_mut_ptr() as u64;
+            crate::descriptor::create_srv(std::ptr::null(), this, std::ptr::null(), handle);
+            let texture = hosted(this, true).expect("a host copy").0.texture.clone();
+            slots.mirror_for_heap_pass(2, handle);
+            assert!(slots.keeps(2));
+            drop(r);
+            // The slot (and the paging queue, a read-only one).
+            let held = others(&texture);
+            assert!(held == 1 || flags == 0);
+            assert_eq!(crate::descriptor::unmake_reset_views(&crate::poolheap::waiting_views()), cleared);
+            assert_eq!(others(&texture), held - cleared);
+            assert_eq!(slots.keeps(2), cleared == 0);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
     fn depth_plane_is_absent_until_first_request_and_then_shared() {
         for (format, split) in [(55, false), (40, false), (118, true), (45, true)] {
             let desc = depth(format);
-            let (texture, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
+            let (texture, _, _) = host_texture(&desc, 0, std::ptr::null(), Some(&[]), 0, None).unwrap();
             let twin = twin_texture(&desc, &texture).unwrap();
             assert_eq!(twin.has_plane(), split);
             assert!(twin.plane_if_made().is_none());
@@ -1297,6 +1331,11 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    // Only committed read-only title textures may receive a priority hint.
+    idle_ok: bool,
+    drawn: std::sync::atomic::AtomicU64,
+    noted: AtomicBool,
+    low: AtomicBool,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1607,10 +1646,24 @@ pub(crate) static COPIES_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic:
 /// Every title texture alive (not buffers), by address: for the statements
 /// that find a texture by address after the fact ([`host_copy_stated`]) and
 /// the memory line. A texture leaves the table before it is freed.
-static TEXTURES: std::sync::Mutex<std::collections::BTreeSet<usize>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
+struct Textures {
+    objects: std::collections::BTreeSet<usize>,
+    // TARGETS_AT only remembers the newest writer. Count all real owners,
+    // including overlapping heap placements and read-only address aliases.
+    anchors: std::collections::BTreeMap<u64, usize>,
+}
 
-fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize>> {
+static TEXTURES: Mutex<Textures> = Mutex::new(Textures {
+    objects: std::collections::BTreeSet::new(),
+    anchors: std::collections::BTreeMap::new(),
+});
+
+fn drop_evict() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PLACED_DROP_EVICT", "evict views at the last texture release")
+}
+
+fn textures() -> std::sync::MutexGuard<'static, Textures> {
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -1891,7 +1944,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
         _ => 0,
     };
-    let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
+    let Some((texture, casts, committed)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at, None) else {
         r.host.refused.store(true, Relaxed);
         return None;
     };
@@ -1919,7 +1972,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             "depth textures: one with unordered access made"
         );
     }
-    let mut host = HostTexture::new(texture, layout);
+    let mut host = HostTexture::new(texture, layout, committed && !r.host.placed.load(Relaxed), None);
     host.filled = fills(&r.desc);
     if !casts.is_empty() {
         use crate::formatviews::{N, add};
@@ -1955,7 +2008,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
 /// under the table's lock, which a texture leaves before it is freed.
 pub(crate) fn host_copy_stated(resource: This) -> bool {
     let all = textures();
-    all.contains(&(resource as usize))
+    all.objects.contains(&(resource as usize))
         && crate::descriptor::waits(resource as usize)
         && host_waits(resource)
         && hosted(resource, true).is_some()
@@ -2053,7 +2106,7 @@ pub(crate) fn census() -> Census {
     let pool = crate::regions::pool_ranges();
     let mut sizes: Vec<(u64, usize)> = Vec::new();
     let all = textures();
-    for &at in all.iter() {
+    for &at in all.objects.iter() {
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
@@ -2201,7 +2254,12 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    fn new(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        layout: u32,
+        committed: bool,
+        rest: Option<u32>,
+    ) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -2220,16 +2278,18 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
-            rest: None,
+            idle_ok: idle::eligible(committed, desc.Flags.0 as u32, rest),
+            drawn: std::sync::atomic::AtomicU64::new(0),
+            noted: AtomicBool::new(false),
+            low: AtomicBool::new(false),
+            rest,
         }
     }
 
     /// A texture of the layer's own that rests in legacy state `rest`
     /// ([`HostTexture::rest`]).
     pub(crate) fn own(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, rest: u32) -> HostTexture {
-        let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
-        own.rest = Some(rest);
-        own
+        HostTexture::new(texture, crate::barriers::LAYOUT_COMMON, false, Some(rest))
     }
 
     /// The host copy of a resource object at a loaded handle
@@ -2288,6 +2348,16 @@ impl HostTexture {
     /// Its mips, array slices and planes.
     pub(crate) fn shape(&self) -> [u32; 3] {
         self.shape
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        HostTexture::new(texture, layout, false, None)
+    }
+
+    /// A copy of the layer's own that always rests in `layout`.
+    pub(crate) fn resting(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+        HostTexture::new(texture, layout, false, None)
     }
 
     /// The formats outside its family it was made castable to
@@ -2447,7 +2517,7 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     let all = textures();
     let this = address as This;
     // SAFETY: a registered texture cannot finish dropping while this table is locked.
-    (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
+    (all.objects.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
@@ -2555,7 +2625,7 @@ fn host_texture(
     title: Option<&[u32]>,
     at: usize,
     placed_bytes: Option<&mut u64>,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, bool)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2611,7 +2681,7 @@ fn host_texture(
         if let Some(out) = placed_bytes {
             *out = bytes;
         }
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2691,7 +2761,7 @@ fn host_texture(
                 }
             };
             let held = |t: &ID3D12Resource| match place {
-                crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold(t, pool_heap),
+                crate::poolheap::Where::Placed(pool_heap, _) => crate::poolheap::hold_alias(t, pool_heap),
                 crate::poolheap::Where::Tiled(pool_heap, tiles) => crate::poolheap::map(t, pool_heap, tiles),
             };
             match (made, texture.take()) {
@@ -2767,12 +2837,18 @@ fn host_texture(
     match made {
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap is counted with the heap.)
-            if !pooled.get() {
+            // Only CreateCommittedResource3 gives this resource its own
+            // pageable allocation. Placed and tiled resources share a heap.
+            let committed = !pooled.get();
+            if committed {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
+                    crate::residency::committed_target(&host.device, &t);
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), committed))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
@@ -2846,7 +2922,14 @@ fn register_resource(resource: Box<Resource>, iid: *const Iid, out: *mut This) -
     // The host copy waits for the texture's first use ([`Hosted`]).
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        textures().insert(at);
+        let anchor = !resource.host.placed.load(Ordering::Relaxed) && drop_evict();
+        {
+            let mut all = textures();
+            all.objects.insert(at);
+            if anchor {
+                *all.anchors.entry(resource.data() as u64).or_default() += 1;
+            }
+        }
         // Synthetic targets publish only after Placed::initialize has made
         // the identity visible to current_target.
         if !fills(&desc) && !resource.host.placed.load(Ordering::Relaxed) {
@@ -2905,7 +2988,23 @@ impl Drop for Resource {
         // Out of the table of textures first: whoever looks at the ones in
         // it does so under its lock.
         if self.desc.dimension != BUFFER {
-            textures().remove(&(std::ptr::from_ref::<Resource>(self) as usize));
+            // Declare the batch first so even unwinding releases it off-lock.
+            // Serialize last-owner removal with registration. The placed table
+            // is always innermost and only tombstones and transfers entries.
+            let mut batch = None;
+            {
+                let mut all = textures();
+                if all.objects.remove(&(std::ptr::from_ref(self) as usize))
+                    && !self.host.placed.load(Ordering::Relaxed)
+                    && let std::collections::btree_map::Entry::Occupied(mut n) = all.anchors.entry(self.data() as u64)
+                {
+                    *n.get_mut() -= 1;
+                    if *n.get() == 0 {
+                        let (at, _) = n.remove_entry();
+                        batch = PlacedEvicted::take_address(at);
+                    }
+                }
+            }
             crate::texevents::object_released(std::ptr::from_ref::<Resource>(self).cast());
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2931,6 +3030,7 @@ impl Drop for Resource {
                     }
                 }
             }
+            drop(batch);
         }
         let made = self.host.made.take();
         #[cfg(feature = "diagnostics")]
@@ -2953,6 +3053,7 @@ impl Drop for Resource {
                 );
             }
         }
+        let target = made.as_ref().filter(|_| !fills(&self.desc)).map(|(host, _)| host.bytes);
         // A running submission may still read the host copy (and a depth
         // texture's colour twin).
         if let Some((host, twin)) = made {
@@ -2961,11 +3062,14 @@ impl Drop for Resource {
                 crate::host::retire(twin);
             }
         }
-        if let Backing::Address(at) = self.backing {
-            crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
-        }
+        let address = match self.backing {
+            Backing::Address(at) => Some(at as usize),
+            _ => None,
+        };
+        crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, address, target);
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
+        crate::hairtables::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
@@ -3339,7 +3443,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
     // (a texture leaves them before it is freed). Pin placed views below.
     if let Some(v) = viewed {
         let all = textures();
-        if all.contains(&(v as usize)) {
+        if all.objects.contains(&(v as usize)) {
             let _ = write!(out, "; the slot's view names {}", one(v));
         }
     }
@@ -3431,7 +3535,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<(windows::Win32::G
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
     let mut bytes = 0;
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _)| (t, bytes))
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0, Some(&mut bytes)).map(|(t, _, _)| (t, bytes))
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3489,6 +3593,28 @@ type Descriptions = crate::host::FastMap<[u32; 14], Arc<Placed>>;
 type PlacedTable = std::collections::BTreeMap<u64, Descriptions>;
 static PLACED_TEXTURES: RwLock<PlacedTable> = RwLock::new(PlacedTable::new());
 
+/// Placed and held bytes are subsets of live host bytes. Sample the
+/// tables separately, without creating host copies or pinning a snapshot.
+pub(crate) fn texture_memory_summary() -> [u64; 5] {
+    let bytes = |this| resource(this).host.made.get().map_or(0, |(copy, twin)| {
+        copy.bytes + twin.as_ref().map_or(0, |t| {
+            t.colour.bytes + t.plane.get().and_then(Option::as_ref).map_or(0, |p| p.bytes)
+        })
+    });
+    let mut counts = [HOST_TEXTURES[1].load(Ordering::Relaxed), 0, 0, 0, 0];
+    {
+        let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
+        for entry in map.values().flat_map(|entries| entries.values()) {
+            counts[1] += 1;
+            counts[2] += entry.get().map_or(0, bytes);
+        }
+    }
+    let queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
+    counts[3] = queue.len() as u64;
+    counts[4] = queue.iter().map(|held| bytes(held.get())).sum();
+    counts
+}
+
 fn placed_at(address: u64) -> Vec<Arc<Placed>> {
     let map = PLACED_TEXTURES.read().unwrap_or_else(|e| e.into_inner());
     map.get(&address).map_or_else(Vec::new, |v| v.values().cloned().collect())
@@ -3500,7 +3626,27 @@ fn placed_at(address: u64) -> Vec<Arc<Placed>> {
 // queue owns the original reference, never a lookup key. The last pin can
 // disappear under submit or staging locks, or during TLS destruction. It
 // must never run Resource::drop (which takes other locks) on that path.
-static EVICTED_HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+struct Evicted {
+    owner: Held,
+    since: std::time::Instant,
+}
+
+impl Evicted {
+    fn get(&self) -> This {
+        self.owner.get()
+    }
+}
+
+static EVICTED_HELD: Mutex<Vec<Evicted>> = Mutex::new(Vec::new());
+
+pub(crate) fn evicted_mb(now: std::time::Instant) -> Option<[u64; 3]> {
+    let queue = EVICTED_HELD.try_lock().ok()?;
+    Some(crate::hostmem::held_mb(now, queue.iter().filter_map(|e| {
+        let (copy, _) = resource(e.get()).host.made.get()?;
+        Some((e.since, copy.bytes))
+    })))
+}
+
 // Publish every queue transition while holding the mutex, including
 // requeues after a snapshot. An empty check needs no lock.
 static EVICTED_PENDING: AtomicBool = AtomicBool::new(false);
@@ -3509,7 +3655,7 @@ impl Drop for Placed {
     fn drop(&mut self) {
         if let Some(this) = self.get() {
             let mut queue = EVICTED_HELD.lock().unwrap_or_else(|e| e.into_inner());
-            queue.push(Held(this));
+            queue.push(Evicted { owner: Held(this), since: std::time::Instant::now() });
             EVICTED_PENDING.store(true, Ordering::Release);
         }
     }
@@ -3518,7 +3664,13 @@ impl Drop for Placed {
 #[cfg(test)]
 static REAP_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-/// Called only after both pager locks are gone. Detach a snapshot so even
+/// Streaming can stop before the last fence or descriptor pin expires.
+/// The acquire below is the only work when the queue is empty.
+pub(crate) fn reap_evicted_held_tick() {
+    reap_evicted_held();
+}
+
+/// Called outside the table and pager locks. Detach a snapshot so even
 /// a large batch of immediately releasable entries drains in one pass.
 /// Release can itself enqueue a placed alias, so do it without the queue lock.
 fn reap_evicted_held() {
@@ -3561,6 +3713,17 @@ pub(crate) struct PlacedEvicted {
 impl PlacedEvicted {
     pub(crate) fn new() -> Self {
         Self { enabled: unmap_evict(), changed: Vec::new(), removed: Vec::new() }
+    }
+
+    /// Caller holds TEXTURES. Move ownership out, leaving notification,
+    /// fence retirement and any final release to the caller after unlock.
+    fn take_address(at: u64) -> Option<Self> {
+        let mut map = PLACED_TEXTURES.write().unwrap_or_else(|e| e.into_inner());
+        let entries = map.remove(&at)?;
+        for entry in entries.values() {
+            entry.evicted.store(true, Ordering::Release);
+        }
+        Some(Self { enabled: true, changed: vec![at], removed: entries.into_values().collect() })
     }
 
     /// Detach before the warm pool can hand out the address. No other locks,
@@ -4031,6 +4194,79 @@ pub(crate) mod placed_unmap_tests {
         batch.take_batch(&[(address, 1)]);
     }
 
+    pub(super) fn anchor(at: u64) -> Held {
+        // SAFETY: DESC is a complete texture description.
+        let desc = unsafe { DESC.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let mut out = std::ptr::null();
+        let r = new_address_resource(at, desc, 0, std::ptr::null());
+        assert_eq!(register_resource(r, &RESOURCE_IIDS[0], &mut out), S_OK);
+        Held(out)
+    }
+
+    #[test]
+    fn hairtables_forget_on_final_texture_release() {
+        if crate::descriptor::stage::run_isolated(
+            "resource::placed_unmap_tests::hairtables_forget_on_final_texture_release",
+        ) {
+            return;
+        }
+        let memory = Box::new([0u8; 256]);
+        let owner = anchor(memory.as_ptr() as u64);
+        let id = owner.get() as usize;
+        let pin = held_texture(id).unwrap();
+        crate::hairtables::note_with(|| [Some(crate::descriptor::View::Shader(id, None)), None]);
+        drop(owner);
+        assert!(crate::hairtables::read_at_recording(false, id));
+        drop(pin);
+        assert!(held_texture(id).is_none());
+        assert!(!crate::hairtables::read_at_recording(false, id));
+    }
+
+    #[test]
+    fn last_anchor_detaches_views_and_tick_reaps_after_copy_release() {
+        if crate::descriptor::stage::run_isolated_with(
+            "resource::placed_unmap_tests::last_anchor_detaches_views_and_tick_reaps_after_copy_release",
+            |cmd| { cmd.env_remove("LARP_PLACED_DROP_EVICT"); },
+        ) {
+            return;
+        }
+        let memory = Box::new([0u8; 256]);
+        let at = memory.as_ptr() as u64;
+        let first = anchor(at);
+        let last = anchor(at);
+        let this = texture_at_table(at, &DESC).unwrap().get().unwrap();
+        let copy = host_side(this).expect("D3D12 texture").0;
+        drop(first);
+        assert!(present(at));
+        assert_eq!(texture_memory_summary()[1..3], [1, copy.bytes]);
+        drop(last);
+        assert!(!present(at));
+        reap_evicted_held_tick();
+        assert_eq!(texture_memory_summary()[3..], [1, copy.bytes]);
+        assert!(EVICTED_HELD.lock().unwrap().iter().any(|held| held.get() == this));
+        drop(copy);
+        reap_evicted_held_tick();
+        assert_eq!(texture_memory_summary()[3..], [0, 0]);
+        assert!(!textures().objects.contains(&(this as usize)));
+    }
+
+    #[test]
+    fn disabled_drop_eviction_keeps_the_view() {
+        if crate::descriptor::stage::run_isolated_with(
+            "resource::placed_unmap_tests::disabled_drop_eviction_keeps_the_view",
+            |cmd| { cmd.env("LARP_PLACED_DROP_EVICT", "0"); },
+        ) {
+            return;
+        }
+        let memory = Box::new([0u8; 256]);
+        let at = memory.as_ptr() as u64;
+        let owner = anchor(at);
+        drop(texture_at_table(at, &DESC).unwrap());
+        drop(owner);
+        assert!(present(at));
+        cleanup(at);
+    }
+
     #[test]
     fn empty_reap_skips_the_queue_lock() {
         if crate::descriptor::stage::run_isolated("resource::placed_unmap_tests::empty_reap_skips_the_queue_lock") {
@@ -4114,13 +4350,16 @@ pub(crate) mod placed_unmap_tests {
             assert!(EVICTED_PENDING.load(Ordering::Acquire));
             assert!(identities.iter().all(|&p| queued.iter().any(|held| held.get() as usize == p)));
         }
-        assert!(identities.iter().all(|p| textures().contains(p)));
+        assert!(identities.iter().all(|p| textures().objects.contains(p)));
         drop(serial);
         reap_evicted_held();
+        // Another test may have detached our batch and cleared EVICTED_PENDING.
+        // Wait for that reaper to finish dropping the snapshot before inspecting it.
+        let _serial = REAP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let all = textures();
         for (&p, slot) in identities.iter().zip(memory.iter()) {
             // Another test can already have reused a freed object pointer.
-            assert!(!all.contains(&p) || resource(p as This).data().cast_const() != slot.as_ptr());
+            assert!(!all.objects.contains(&p) || resource(p as This).data().cast_const() != slot.as_ptr());
         }
     }
 
@@ -4302,10 +4541,10 @@ pub(crate) mod placed_unmap_tests {
         assert!(EVICTED_HELD.lock().unwrap().iter().any(|h| h.get() == this));
         assert!(alias_of(this).is_none());
         reap_evicted_held();
-        assert!(textures().contains(&(this as usize)));
+        assert!(textures().objects.contains(&(this as usize)));
         drop(copy);
         reap_evicted_held();
-        assert!(!textures().contains(&(this as usize)));
+        assert!(!textures().objects.contains(&(this as usize)));
     }
 }
 

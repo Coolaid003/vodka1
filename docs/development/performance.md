@@ -10,11 +10,27 @@ Start with the actual regression and a decision criterion. Examples include a fr
 4. Report individual runs and medians with spread. Record the sample count and frame-time p50, p95, p99, maximum and gaps over the chosen thresholds per minute. If reporting 1% low FPS, state the formula. One convention is 1000 divided by the mean of the slowest 1% of frame intervals in milliseconds, rounding the interval count up.
 5. Distinguish base, presented and displayed frames. Keep dropped frames and excluded windows visible. A parenthesized overlay estimate does not establish physical scanout. Compare like measurements.
 
+Include [automatic frame pacing](../visual-regression.md#automatic-frame-pacing)
+for every VIrage pass. Report both sides' median and p95 absolute changes between
+consecutive frame times and the count, total pairs and percentage over 10 ms.
+Include the separate 10 to 30 second window for `city-cpu-night`. Investigate
+review flags alongside FPS and hitch rates. Calibrate hard limits only after
+repeated matched controls.
+
 ## Interpret carefully
 
 Line up timestamps across captures, including time zones and process age. A long interval in GPU wait can reflect missing submissions. CPU busy in a presentation trace can include elapsed time while descheduled. Host counters may overlap. Avoid adding them or diagnosing a cause from coincidence.
 
 For a suspected stall preserve the exact interval and the adjacent frames. Check queue activity, runnable versus blocked time and the relevant call stacks. Record competing explanations and the cheapest test to distinguish them. Report regressions even when average FPS improved. A microbenchmark supports a claim about that workload only.
+
+## Video memory after a graphics change
+
+Restart between comparisons and vary one environment variable at a time. Use a fixed camera and a warm scene. Record local and shared memory, pool sizes, GPU waits and the pressure level. A return to level zero can still leave no room under the copy placement limit. The log reports the mover's sampled card use, limit and remaining room in MiB.
+
+| Runtime control | Default | Comparison |
+|---|---|---|
+| `LARP_RESET_TARGET_VIEWS` | On | Set to `0` to disable standalone target cleanup and the late heap recheck. Change render scale and back eight times. Check cleared and deferred slots, `drain_ms`, `walk_ms` and whether Textures and AliasPool return to their original range within 30 seconds. After eight drains without a clear, retries should stop until a new reset batch arrives. |
+| `LARP_RESIDENCY_ALIAS_POOL` | On | Set to `0` to leave priority to the driver. Active shared heaps request high priority and retired heaps request normal. With a known budget, committed writable textures including depth and stencil twins request high priority when heap sharing is off. Sharing follows the first usable budget (off at 10 GiB or more) unless overridden by `LARP_ALIAS_SHARE`. Compare 25 minutes of streaming, menu return and GPU wait at matching draw counts. |
 
 ## Visual regression checks
 

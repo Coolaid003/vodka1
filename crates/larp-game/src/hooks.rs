@@ -368,6 +368,27 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// The reflections' two tile lists, for each of the title's three kinds of
+/// reflecting surface: one lists tiles by half-size texel, the other by
+/// pixel.
+#[derive(Debug, Clone, Copy)]
+pub struct ReflectionTiles {
+    /// The frame reset's callback that makes the reflections' textures and
+    /// buffers for the current quality level, each from the object its slot
+    /// holds. Traced at the screen's size (global illumination at ultra) the
+    /// reflections need one list, and the second slot gets the first's
+    /// buffer and view.
+    pub setup: Function,
+    /// Offsets in the image of the first list's slots and the second's: the
+    /// buffers, then their views.
+    pub slots: [(usize, usize); 2],
+}
+
+impl ReflectionTiles {
+    /// The kinds of surface, a pointer each in every set of slots.
+    pub const KINDS: usize = 3;
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -703,6 +724,10 @@ pub struct MipCounts {
 /// changes take.
 #[derive(Debug, Clone, Copy)]
 pub struct SettingsManager {
+    /// No-argument initializer that resets the first four world LOD floats.
+    pub lod_init: Function,
+    /// First float only. The settings apply stores block +0x524 here.
+    pub world_lod: usize,
     /// `frame_settings_mgr_apply(manager, settings, flag)`: copies a settings
     /// block (0x6F8 bytes) over the manager's current one and applies it. The
     /// only writer of the current block: the boot preset, the pending and the
@@ -1279,6 +1304,9 @@ pub struct Hooks {
     /// of the free list besides the pool's init and its alloc; its callers
     /// reach it through a jump and a tail call.
     pub view_pool_free: Option<Function>,
+    /// The reflections' tile lists, which stay one buffer after the level
+    /// that shares them.
+    pub reflection_tiles: Option<ReflectionTiles>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`
     /// (xmm0, rdx, r8d, xmm3; the band in eax): the first `i` below `n`
     /// with `thresholds[i] > d2 * scale` (an unordered compare is not
@@ -1289,6 +1317,8 @@ pub struct Hooks {
     /// Replaced whole (`apps/larp` `hooks.rs`
     /// `stream_band`).
     pub stream_band: Option<Function>,
+    /// Motion limit for rising texture bands (wanted, current, optional object).
+    pub stream_speed: Option<Function>,
     pub settings: Option<SettingsManager>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -1764,10 +1794,29 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x89, 0xC8, 0x48, 0x2B, 0x05, 0x5E, 0x6F, 0x63, 0x02],
         rip_relative: &[6],
     }),
+    reflection_tiles: Some(ReflectionTiles {
+        // push rbp, r15, r14, r13.
+        setup: Function { rva: 0x1EE_A9E0, entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        slots: [(0x876_E680, 0x876_E640), (0x876_E6A0, 0x876_E660)],
+    }),
     // test r8d, r8d; jz short (compared only: the function is replaced, not
     // run).
     stream_band: Some(Function { rva: 0x4F5_0520, entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C], rip_relative: &[] }),
+    stream_speed: Some(Function {
+        rva: 0x4FC_AB50,
+        // Replace only: the short branch skips the early return.
+        entry: &[0x38, 0xD1, 0x77, 0x03, 0x89, 0xC8, 0xC3, 0x80, 0x3D, 0xBF, 0xCC, 0x90, 0x04, 0x01],
+        rip_relative: &[],
+    }),
     settings: Some(SettingsManager {
+        // World scale identified by ToLIManl/VIctory-Hydra, Stage 14.
+        // sub rsp, 28h / vbroadcastss xmm0, [rip + disp32] (1.0).
+        lod_init: Function {
+            rva: 0x1DF_5040,
+            entry: &[0x48, 0x83, 0xEC, 0x28, 0xC4, 0xE2, 0x79, 0x18, 0x05, 0x8B, 0x1E, 0x1D, 0x04],
+            rip_relative: &[9],
+        },
+        world_lod: 0x0A15_E200,
         apply: Function {
             rva: 0x1D7_0C40,
             // push r15, r14, r13, r12, rsi, rdi, rbp, rbx.
@@ -2541,6 +2590,18 @@ mod tests {
 
     fn retail() -> &'static Hooks {
         hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap()
+    }
+
+    #[test]
+    fn speed_rule_entry_compares_the_mapped_vehicle_flag() {
+        let h = retail();
+        let f = h.stream_speed.unwrap();
+        assert_eq!(f.rva, 0x4FC_AB50);
+        assert_eq!(&f.entry[..9], &[0x38, 0xd1, 0x77, 3, 0x89, 0xc8, 0xc3, 0x80, 0x3d]);
+        let displacement = i32::from_le_bytes(f.entry[9..13].try_into().unwrap());
+        assert_eq!((f.rva + 14).wrapping_add_signed(displacement as isize), h.mip_counts.unwrap().motion + 0x1d);
+        assert_eq!(f.entry[13], 1);
+        assert!(hooks(&h.blake3[..63]).is_none());
     }
 
     #[test]

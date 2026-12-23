@@ -154,6 +154,120 @@ test('downgrading customized Pro removes each unchanged override and preserves p
   }
 })
 
+test('leaving Pro from the console row gives back the values chosen before Pro and keeps edits made under Pro', () => {
+  for (const id of ['series-x', 'series-s']) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.config.launch.console = 'series-x'
+    const before = { ray_reconstruction: 'on', reflex: 'on', texture_streaming_quality: 'medium', bvh_quality: 'high' }
+    Object.assign(app.values, before)
+    app.applyConsoleProfile('ps5-pro')
+    assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+    assert.equal(app.settingValue('texture_streaming_quality'), 'high')
+    app.values.water_quality = 'low'
+    app.applyConsoleProfile(id)
+    assert.equal(app.activeConsoleProfile(), id)
+    for (const [key, value] of Object.entries(before)) assert.equal(app.settingValue(key), value, key)
+    assert.equal(app.settingValue('water_quality'), 'low')
+    assert.equal(app.settingValue('tree_tessellation_enabled'), 'default')
+    assert.ok(!('water_quality' in app.writes.at(-1)))
+    app.undoGraphicsPreset()
+    assert.equal(app.activeConsoleProfile(), 'ps5-pro')
+    app.applyConsoleProfile(id)
+    // Given back once: a later way back to Pro does not reuse them.
+    assert.equal(app.settingValue('texture_streaming_quality'), 'default')
+  }
+})
+
+test('leaving Pro ignores the values saved before Pro in another profile or data folder', () => {
+  for (const change of [app => { app.config.activeProfile = 'Other' }, app => { app.config.paths.dataDir = 'other' }]) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.config.launch.console = 'series-x'
+    Object.assign(app.values, { ray_reconstruction: 'on', texture_streaming_quality: 'medium' })
+    app.applyConsoleProfile('ps5-pro')
+    change(app)
+    app.applyConsoleProfile('series-x')
+    assert.equal(app.activeConsoleProfile(), 'series-x')
+    assert.equal(app.settingValue('ray_reconstruction'), 'default')
+    assert.equal(app.settingValue('texture_streaming_quality'), 'default')
+  }
+})
+
+test('previous 0.9.0 Pro profiles keep generation-specific ownership on downgrade and overrides', () => {
+  const legacyValues = {
+    reflection_quality: 'high',
+    volumetrics_quality: 'medium',
+    texture_streaming_quality: 'medium',
+    ped_max_texture_quality: 'high',
+    ped_prop_max_texture_quality: 'high',
+    weapon_max_texture_quality: 'medium',
+    vrs_enabled: 'on',
+  }
+  for (const id of ['series-x', 'series-s']) {
+    const app = fixture('blackwell')
+    app.tab = 'Settings'
+    app.applyConsoleProfile('ps5-pro')
+    // Simulate a saved 0.9.0 Pro profile reloaded on a fresh launcher session
+    // where the user had manually upgraded reflection_quality and full_reflections.
+    const savedValues = { ...app.values, ...legacyValues, reflection_quality: 'ultra', full_reflections: 'on', water_quality: 'low' }
+    const fresh = fixture('blackwell')
+    fresh.tab = 'Settings'
+    fresh.config.launch.console = 'series-x'
+    Object.assign(fresh.values, savedValues)
+    assert.equal(fresh.activeConsoleProfile(), 'ps5-pro')
+    assert.deepEqual(Array.from(fresh.experimentalOverrides()).sort(), ['reflection_quality', 'water_quality'])
+    fresh.applyConsoleProfile(id)
+    assert.equal(fresh.activeConsoleProfile(), id)
+    for (const key of Object.keys(legacyValues)) {
+      const expected = key === 'reflection_quality' ? 'ultra' : 'default'
+      assert.equal(fresh.settingValue(key), expected, key)
+    }
+    assert.equal(fresh.settingValue('bvh_quality'), 'default')
+    assert.equal(fresh.settingValue('full_reflections'), 'on')
+    assert.equal(fresh.settingValue('water_quality'), 'low')
+    assert.deepEqual(Array.from(fresh.experimentalOverrides()).sort(), ['reflection_quality', 'water_quality'])
+  }
+
+  // Current 0.9.1 Pro keeps its generation when the user tweaks four of the seven
+  // changed settings back to old values, both with beforePro tracked and after reload.
+  const fourTweaks = {
+    reflection_quality: 'high',
+    volumetrics_quality: 'medium',
+    texture_streaming_quality: 'medium',
+    vrs_enabled: 'on',
+  }
+  const tracked = fixture('blackwell')
+  tracked.tab = 'Settings'
+  tracked.config.launch.console = 'series-x'
+  Object.assign(tracked.values, { reflection_quality: 'low', vrs_enabled: 'off' })
+  tracked.applyConsoleProfile('ps5-pro')
+  Object.assign(tracked.values, fourTweaks)
+  assert.equal(tracked.activeConsoleProfile(), 'ps5-pro')
+  assert.deepEqual(Array.from(tracked.experimentalOverrides()).sort(), Object.keys(fourTweaks).sort())
+  const reloadedValues = { ...tracked.values }
+  tracked.applyConsoleProfile('series-x')
+  for (const [key, value] of Object.entries(fourTweaks)) {
+    assert.equal(tracked.settingValue(key), value, key)
+  }
+  assert.equal(tracked.settingValue('full_reflections'), 'default')
+  assert.equal(tracked.settingValue('bvh_quality'), 'default')
+
+  // Even after a restart (no beforePro), four tweaks still stay current-generation.
+  const reloaded = fixture('blackwell')
+  reloaded.tab = 'Settings'
+  reloaded.config.launch.console = 'series-x'
+  Object.assign(reloaded.values, reloadedValues)
+  assert.equal(reloaded.activeConsoleProfile(), 'ps5-pro')
+  assert.deepEqual(Array.from(reloaded.experimentalOverrides()).sort(), Object.keys(fourTweaks).sort())
+  reloaded.applyConsoleProfile('series-x')
+  for (const [key, value] of Object.entries(fourTweaks)) {
+    assert.equal(reloaded.settingValue(key), value, key)
+  }
+  assert.equal(reloaded.settingValue('full_reflections'), 'default')
+  assert.equal(reloaded.settingValue('bvh_quality'), 'default')
+})
+
 test('Radeon treats imported DLSS generation as Auto, limits it to 2× and keeps the saved preference for Undo', () => {
   const app = fixture('rdna3')
   app.hardware.vendorId = 0x1002
@@ -208,7 +322,7 @@ test('smart 2x requires verified runtimes for older RTX, respects Linux pins and
       assert.equal(fg.settings.frame_generator, unlock || ['ada', 'blackwell'].includes(arch) ? 'dlss' : 'fsr')
     }
     const off = app.smartFrameGeneration(false)
-    assert.ok(!('useMfgUnlocker' in off.launch), 'turning frame generation off keeps the unlocker ready for F10')
+    assert.ok(!('useMfgUnlocker' in off.launch), 'turning frame generation off preserves the unlocker preference')
     assert.equal(off.settings.frame_generation, 'default')
     app.config.linux = { pins: { upscaler: 'fsr', upscaler_mode: 'balanced', frame_generation: 'off' } }
     app.applyGraphicsPreset('quality')
@@ -259,13 +373,13 @@ test('Graphics shows the active preset, gated Pro and a profile-scoped one-step 
   assert.match(html, /Quality preset.*Console profile/s)
   assert.match(html, /data-profile="balanced"/)
   assert.doesNotMatch(app.renderPresetRow(), /aria-checked="true"/)
-  assert.match(app.defaultResolutionLabel(), /Auto \(1920x1080\)/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(1920×1080\)/)
   const { displayWidth, displayHeight } = app.hardware
   Object.assign(app.hardware, { displayWidth: 3840, displayHeight: 1600 })
   app.config.launch.ultrawide = true
-  assert.match(app.defaultResolutionLabel(), /Auto \(3840x1600\)/)
+  assert.match(app.defaultResolutionLabel(), /Auto \(3840×1600\)/)
   app.config.launch.ultrawide = false
-  assert.doesNotMatch(app.defaultResolutionLabel(), /3840x1600/)
+  assert.doesNotMatch(app.defaultResolutionLabel(), /3840×1600/)
   Object.assign(app.hardware, { displayWidth, displayHeight })
   const choices = [...html.matchAll(/data-seg-key="console" data-seg-value="([^"]+)"/g)].map(m => m[1])
   assert.deepEqual(choices, ['series-s', 'series-x', 'ps5-pro'])
@@ -352,9 +466,22 @@ test('INT8 install is offered once when DLSS uses it for both upscaling and fram
   assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-int8"/)
 })
 
+test('the Frame Warp install offer follows the active generator and upscaler', () => {
+  const app = fixture()
+  app.hardware.vendorId = 0x10de
+  app.packages = [{ id: 'dlss-latewarp', status: 'Missing' }]
+  Object.assign(app.values, { frame_warp: 'on', upscaler: 'dlss', frame_generation: '2x', frame_generator: 'fsr' })
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+  app.values.frame_generator = 'dlss'
+  assert.match(app.renderDlssRuntimeCallouts(), /data-runtime="dlss-latewarp"/)
+  app.values.upscaler = 'off'
+  assert.equal(app.renderDlssRuntimeCallouts(), '')
+})
+
 test('experimental reset keeps curated Pro controls and targeted runtime installs track the GPU', () => {
   for (const arch of ['blackwell', 'ada']) {
     const app = fixture(arch)
+    app.hardware.vendorId = 0x10de
     app.applyConsoleProfile('ps5-pro')
     app.values.lod_scale = '2'
     assert.equal(app.experimentalOverrides().length, 1)

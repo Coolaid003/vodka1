@@ -20,6 +20,9 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Reordered, Structured};
 
+// rr-raw:begin
+mod rr_raw;
+// rr-raw:end
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -566,6 +569,14 @@ pub(crate) struct Parts<'a> {
     pub prims: Vec<SigElement>,
     /// Mesh: what the group id arrives multiplied by.
     pub mesh_stride: u32,
+}
+
+/// `LARP_PLACE_VALUES` (default on; `0`, `off` or `false` turns it off): on a
+/// Radeon card, a compute program that repeats much of its arithmetic in
+/// sibling branches makes it once (`super::bitcode::opt::values`).
+pub(crate) fn place_values() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_switch_on("LARP_PLACE_VALUES"))
 }
 
 enum Stop {
@@ -1340,6 +1351,10 @@ fn plan_latches(
 }
 
 struct Lower<'a> {
+    // rr-raw:begin
+    raw: rr_raw::Sites,
+    capture: Option<Vec<V>>,
+    // rr-raw:end
     s: Shader,
     x: &'a Parts<'a>,
     shared: &'a Shared,
@@ -1599,6 +1614,8 @@ struct Lower<'a> {
     quad_whole: Option<Option<Vec<bool>>>,
     /// A pixel lane's position in its quad, once asked ([`Self::quad_position`]).
     quad_pos: Option<V>,
+    /// Whether this lane is a helper, asked once at the entry ([`with_helper_at_entry`]).
+    helper_at_entry: Option<V>,
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
@@ -3265,7 +3282,7 @@ thread_local! {
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
 /// and other GPUs read their rows as before.
-fn user_zero_wanted(stage: HwStage) -> bool {
+pub(super) fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
@@ -3443,6 +3460,8 @@ thread_local! {
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_kills_going_on`].
     static KILLS_GO_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_helper_at_entry`].
+    static HELPER_AT_ENTRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// [from larp #3535] Runs `f` with every lane of a pixel program going on past its kills
@@ -3453,6 +3472,15 @@ thread_local! {
 /// kill inside a per-lane branch.
 pub(super) fn with_kills_going_on<R>(f: impl FnOnce() -> R) -> R {
     crate::with_translation_setting(&KILLS_GO_ON, true, f)
+}
+
+/// Runs `f` with a program that every lane goes on past its kills ([`with_kills_going_on`])
+/// asking `isHelperLane` once, at its entry, instead of in each waterfall loop
+/// ([`Lower::helper_reads_own`]) (`LARP_HELPER_AT_ENTRY`). Query after any entry quad
+/// discard. Later discards are at export or return, so no further lane entering the
+/// loop changes helper status (#1832).
+pub(super) fn with_helper_at_entry<R>(f: impl FnOnce() -> R) -> R {
+    crate::with_translation_setting(&HELPER_AT_ENTRY, true, f)
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -4144,6 +4172,10 @@ impl<'a> Lower<'a> {
             )
         });
         Lower {
+            // rr-raw:begin
+            raw: rr_raw::Sites::current(),
+            capture: None,
+            // rr-raw:end
             s,
             x,
             shared,
@@ -4289,6 +4321,7 @@ impl<'a> Lower<'a> {
             quad_live_on: HashSet::new(),
             quad_whole: None,
             quad_pos: None,
+            helper_at_entry: None,
             quad_every: None,
             left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
             inner: vec![None; p.blocks.len()],
@@ -5099,6 +5132,9 @@ impl<'a> Lower<'a> {
         {
             return Err(unsupported(0, "a join made after the joins were filled"));
         }
+        // rr-raw:begin
+        self.raw.verify()?;
+        // rr-raw:end
         let mesh_shape = self.mesh_shape_now();
         if let Some(stride) = self.exchange_bank_stride {
             if self.exchange_bank_pairs >= 2 && self.exchange_sites.len() >= 2 {
@@ -5679,22 +5715,7 @@ impl<'a> Lower<'a> {
         };
         let entry = self.s.entry;
         let row = self.s.m.i32(index / 4);
-        // The row plus a dword the host sets to 0 (`USER_ZERO`, which says why).
-        let row = if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
-            row
-        } else {
-            let zero = match self.user_zero {
-                Some(z) => z,
-                None => {
-                    self.user_zero_loading = true;
-                    let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
-                    self.user_zero_loading = false;
-                    self.user_zero = Some(z);
-                    z
-                }
-            };
-            self.s.m.bin(entry, Bin::Add, row, zero)
-        };
+        let row = self.unknown_row(entry, row);
         let r = self.s.op(
             entry,
             "cbufferLoadLegacy.i32",
@@ -5704,6 +5725,35 @@ impl<'a> Lower<'a> {
             &[h, row],
         );
         self.s.m.extract(entry, r, index % 4)
+    }
+
+    /// Constant-buffer row `row`, plus a dword the host sets to 0 where the
+    /// driver must not know the row when it compiles the program
+    /// (`USER_ZERO`, which says why); `row` itself elsewhere, and for the
+    /// load of that dword.
+    fn unknown_row(&mut self, at: usize, row: V) -> V {
+        match self.row_zero() {
+            Some(zero) => self.s.m.bin(at, Bin::Add, row, zero),
+            None => row,
+        }
+    }
+
+    /// The dword [`Self::unknown_row`] adds, where it adds one. The title's
+    /// own root constant buffers do not get it: no stale read of one is known.
+    fn row_zero(&mut self) -> Option<V> {
+        if self.user_zero_loading || !user_zero_wanted(self.x.native.stage) {
+            return None;
+        }
+        Some(match self.user_zero {
+            Some(z) => z,
+            None => {
+                self.user_zero_loading = true;
+                let z = self.host_word(RootType::Other(super::shader::USER_ZERO), 0, 0);
+                self.user_zero_loading = false;
+                self.user_zero = Some(z);
+                z
+            }
+        })
     }
 
     /// Whether some instruction computes with `v` (scalar or vector
@@ -7932,6 +7982,12 @@ impl<'a> Lower<'a> {
 
     /// [`Self::write`] of a dword already placed (SDWA applied).
     fn write_placed(&mut self, inst: &Inst, reg: Reg, x: V, guard: Option<V>) {
+        // rr-raw:begin
+        if let Some(values) = &mut self.capture {
+            values.push(x);
+            return;
+        }
+        // rr-raw:end
         let Some(new) = inst.write(reg) else { return };
         // (the register's old value is the register's, not what the scalars made)
         let free = std::mem::replace(&mut self.free_on, false);
@@ -8589,7 +8645,19 @@ impl<'a> Lower<'a> {
             return first;
         }
         let c = self.cur;
-        let helper = self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+        let helper = if KILLS_GO_ON.get() && HELPER_AT_ENTRY.get() {
+            match self.helper_at_entry {
+                Some(h) => h,
+                None => {
+                    let e = self.s.entry;
+                    let h = self.s.op(e, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[]);
+                    self.helper_at_entry = Some(h);
+                    h
+                }
+            }
+        } else {
+            self.s.op(c, "isHelperLane.i1", Attr::ReadOnly, self.s.t.i1, 221, &[])
+        };
         self.s.m.select(c, helper, own, first)
     }
 
@@ -10360,7 +10428,7 @@ impl<'a> Lower<'a> {
                 let b = self.cur;
                 let off = self.s.m.i32(4 * k as u32);
                 let a = self.s.m.bin(b, Bin::Add, addr, off);
-                let x = self.cbuffer_dword(h, a);
+                let x = self.cbuffer_dword(h, a, false);
                 both.push((x, r));
             }
             let both = self.end_guarded(at, &both);
@@ -10408,7 +10476,8 @@ impl<'a> Lower<'a> {
         // A promoted static table constant view: native root CBV
         // (`b<b_reg>` in `ROOT_CBV_SPACE`, `cbufferLoadLegacy` -> hardware constant cache).
         // Otherwise a table's constant view reads through `SLOT_TABLES` (`t252`) + `heap_view_slot`.
-        let h = if let Some(b_reg) = self.promoted_cbv_reg(src) {
+        let promoted = self.promoted_cbv_reg(src);
+        let h = if let Some(b_reg) = promoted {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             self.s.root_cbv_handle(b_reg)
         } else if let Some((h, at)) = self.table_constants(src)? {
@@ -10450,6 +10519,7 @@ impl<'a> Lower<'a> {
                         Some(&r) => r,
                         None => {
                             let ri = self.s.m.i32(byte >> 4);
+                            let ri = if promoted.is_some() { self.unknown_row(c, ri) } else { ri };
                             let r = self.s.op(
                                 c,
                                 "cbufferLoadLegacy.i32",
@@ -10467,7 +10537,7 @@ impl<'a> Lower<'a> {
                 None => {
                     let off = self.s.m.i32(4 * k);
                     let a = self.s.m.bin(c, Bin::Add, addr, off);
-                    self.cbuffer_dword(h, a)
+                    self.cbuffer_dword(h, a, promoted.is_some())
                 }
             };
             self.write(inst, Reg::S(code + k as u8), x, None);
@@ -10826,11 +10896,22 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
-    /// The dword at a computed byte address of a constant buffer.
-    fn cbuffer_dword(&mut self, h: V, a: V) -> V {
+    /// The dword at a computed byte address of a constant buffer;
+    /// `promoted`: one of the table's bound as a root CBV, whose row must
+    /// stay unknown (`unknown_row`) where the address comes out a constant.
+    /// The zero goes into the address, as a whole row: the clean-up passes
+    /// (`fuse_cbuffer_rows`) still see which dwords share a row.
+    fn cbuffer_dword(&mut self, h: V, a: V, promoted: bool) -> V {
         let c = self.cur;
         let four = self.s.m.i32(4);
-        let ri = self.s.m.bin(c, Bin::LShr, a, four);
+        let at = match if promoted { self.row_zero() } else { None } {
+            Some(zero) => {
+                let rows = self.s.m.bin(c, Bin::Shl, zero, four);
+                self.s.m.bin(c, Bin::Add, a, rows)
+            }
+            None => a,
+        };
+        let ri = self.s.m.bin(c, Bin::LShr, at, four);
         let r = self.s.op(
             c,
             "cbufferLoadLegacy.i32",
@@ -14197,6 +14278,9 @@ impl<'a> Lower<'a> {
                     Cast::UiToFp
                 };
                 let r = self.s.m.cast(c, op, a, self.s.t.f32);
+                // rr-raw:begin
+                let r = self.raw_ray(inst, r)?;
+                // rr-raw:end
                 float(self, r)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
@@ -14360,6 +14444,9 @@ impl<'a> Lower<'a> {
                 let a = self.modified_src_bits(inst, 0)?;
                 let bb = self.modified_src_bits(inst, 1)?;
                 let r = self.s.m.select(c, cond, bb, a);
+                // rr-raw:begin
+                let r = self.raw_tag(inst, r)?;
+                // rr-raw:end
                 write_bits(self, r)
             }
             "v_add_co_u32" | "v_sub_co_u32" | "v_subrev_co_u32" | "v_add_co_ci_u32"
@@ -14597,6 +14684,9 @@ impl<'a> Lower<'a> {
             }
             _ => {
                 let r = self.integer(inst, name)?;
+                // rr-raw:begin
+                let r = self.raw_cycle(inst, r)?;
+                // rr-raw:end
                 int(self, r)
             }
         }
@@ -15913,6 +16003,9 @@ impl<'a> Lower<'a> {
             }
             _ => return Err(inst.name()),
         };
+        // rr-raw:begin
+        let r = self.raw_compare(inst, r)?;
+        // rr-raw:end
         self.lane_bits_for(inst, r);
         Ok(())
     }
@@ -17515,7 +17608,8 @@ impl<'a> Lower<'a> {
             };
             // A promoted static table constant view uses a native root CBV;
             // otherwise a table's constant view reads through `table_constants`.
-            let (placed, h) = if let Some(b_reg) = self.promoted_cbv_reg(src) {
+            let promoted = self.promoted_cbv_reg(src);
+            let (placed, h) = if let Some(b_reg) = promoted {
                 self.note_constants(src, None);
                 (None, self.s.root_cbv_handle(b_reg))
             } else {
@@ -17534,7 +17628,7 @@ impl<'a> Lower<'a> {
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
                 let x = match placed {
                     Some((_, at)) => self.constants_dword(h, at, a),
-                    None => self.cbuffer_dword(h, a),
+                    None => self.cbuffer_dword(h, a, promoted.is_some()),
                 };
                 self.write(inst, Reg::V(reg + k as u8), x, guard);
             }
@@ -19934,6 +20028,10 @@ pub(super) mod int_image_load_tests {
             words.extend_from_slice(&vop3(0x366, 4, 193, if lo { 256 + 4 } else { 128 + add }, 128));
         }
         words.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
+        emit_pixel_words(wave64, &words)
+    }
+
+    fn emit_pixel_words(wave64: bool, words: &[u32]) -> Vec<u8> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64,
@@ -19979,6 +20077,99 @@ pub(super) mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    // Resolve calls by their relative function IDs, counting only non-void
+    // results. Track the block and instruction order in the actual bitcode.
+    fn pixel_calls(dxil: &[u8]) -> Vec<(usize, String)> {
+        let mut names = std::collections::HashMap::new();
+        let (mut id, mut block) = (0u64, 0usize);
+        let mut calls = Vec::new();
+        dxil_records(dxil, |section, code, ops| match (section, code) {
+            (8, 7 | 8) | (11, 3 | 4 | 6 | 7) => id += 1,
+            (14, 1) => {
+                let name: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                names.insert(ops[0], name);
+            }
+            (12, 1) => {}
+            (12, 10 | 11) => block += 1,
+            (12, 34) => {
+                let name = &names[&(id - ops[3])];
+                if name != "dx.op.discard" && !name.starts_with("dx.op.storeOutput.") {
+                    id += 1;
+                }
+                calls.push((block, name.clone()));
+            }
+            (12, _) => id += 1,
+            _ => {}
+        });
+        calls
+    }
+
+    #[test]
+    fn waterfall_reuses_one_helper_query_after_the_quad_discard() {
+        use crate::emit::{RDNA_DISCARD_PROGRAMS, TranslatorFacts, with_discard_helpers, with_facts};
+        // Disable the optional passes in a fresh process so CSE cannot
+        // hide a second helper query or remove the waterfall fixture.
+        const CHILD: &str = "TEST_WATERFALL_HELPERS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(CHILD, "1")
+                .env("LARP_SHADER_OPT", "0")
+                .env_remove("LARP_HELPER_AT_ENTRY")
+                .output().unwrap();
+            let out = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && out.contains("1 passed"),
+                "{out} {}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let mut words = vop3(0x365, 4, 193, 128, 128).to_vec(); // lane number
+        words.extend([
+            vop2(0x25, 5, 4, 129), // v5 = lane + 1
+            0x7d84_0880, // v_cmp_eq_u32 vcc, 0, v4
+            0x8a02_6a7e, // s_andn2_b32 s2, exec_lo, vcc_lo
+            s_cbranch_scc0(12), // no live lanes: skip to the final end
+            0xbefe_0902, // s_wqm_b32 exec_lo, s2
+            vop1(2, 3, 260), // waterfall: first lane's v4 and v5
+            vop1(2, 4, 261),
+            0x7d84_0803, // v_cmp_eq_u32 vcc, s3, v4
+            0xbe85_3c6a, // s_and_saveexec_b32 s5, vcc_lo
+            vop1(0x006, 6, 3),
+            vop1(0x006, 7, 4),
+            0x897e_057e, // s_xor_b32 exec_lo, exec_lo, s5
+            0xbf89_fff8, // s_cbranch_execnz to the first read
+            s_mov_b32(126, 2), // export only the live lanes
+            0xf800_180f, 0x0706_0706,
+            S_ENDPGM,
+        ]);
+        let facts = TranslatorFacts { rdna3: true, ..Default::default() };
+        for quad in [false, true] {
+            for listed in [true, false] {
+                let hash = if listed { RDNA_DISCARD_PROGRAMS[0] } else { 0 };
+                let emit = || with_facts(facts, || with_discard_helpers(hash, || emit_pixel_words(false, &words)));
+                let dxil = if quad { super::with_quad_mask(emit) } else { emit() };
+                let calls = pixel_calls(&dxil);
+                let blocks = |name: &str| calls.iter().filter(|c| c.1 == name).map(|c| c.0).collect::<Vec<_>>();
+                let reads = blocks("dx.op.waveReadLaneFirst.i32");
+                assert_eq!(reads.len(), 2, "{calls:?}");
+                assert!(reads.iter().all(|&b| b != 0));
+                let helpers = blocks("dx.op.isHelperLane.i1");
+                if listed {
+                    assert_eq!(helpers, [0], "{calls:?}");
+                    let entry: Vec<_> = calls.iter().filter(|c| c.0 == 0)
+                        .map(|c| c.1.as_str()).filter(|n| matches!(*n, "dx.op.discard" | "dx.op.isHelperLane.i1"))
+                        .collect();
+                    if quad {
+                        assert_eq!(entry, ["dx.op.discard", "dx.op.isHelperLane.i1"]);
+                    } else {
+                        assert_eq!(entry, ["dx.op.isHelperLane.i1"]);
+                    }
+                } else {
+                    assert_eq!(helpers, reads);
+                }
+            }
+        }
     }
 
     #[test]
@@ -20296,6 +20487,18 @@ mod s_buffer_load_tests {
     /// clamp (`UMin`), `view_shift` guard (`UMax` or `share_view_shift_bounds`),
     /// and constant byte offset.
     fn inspect_raw_f32_loads(dxil: &[u8]) -> Vec<RawLoadInfo> {
+        inspect_loads(dxil).raw
+    }
+
+    #[derive(Debug)]
+    struct Loads {
+        raw: Vec<RawLoadInfo>,
+        /// Literal row of each cbuffer load, or None for a computed row.
+        rows: Vec<Option<i64>>,
+        group_row_with_zero: bool,
+    }
+
+    fn inspect_loads(dxil: &[u8]) -> Loads {
         let start = dxil
             .windows(4)
             .position(|w| w == b"BC\xc0\xde")
@@ -20345,6 +20548,9 @@ mod s_buffer_load_tests {
         enum Def {
             Add(u32, u32),
             Sub(u32, u32),
+            Shl(u32, u32),
+            LShr(u32, u32),
+            Extract(u32),
             Call(String, Vec<u32>),
         }
 
@@ -20359,6 +20565,7 @@ mod s_buffer_load_tests {
         let mut symtab: HashMap<u32, String> = HashMap::new();
         let mut defs: HashMap<u32, Def> = HashMap::new();
         let mut raw_loads: Vec<(u32, u32)> = Vec::new();
+        let mut cbuffer_rows: Vec<u32> = Vec::new();
         let mut inst_id = 0u32;
 
         while b.pos + 2 <= bc.len() * 8 {
@@ -20433,6 +20640,10 @@ mod s_buffer_load_tests {
                                     defs.insert(inst_id, Def::Add(lhs, rhs));
                                 } else if ops[2] == 1 {
                                     defs.insert(inst_id, Def::Sub(lhs, rhs));
+                                } else if ops[2] == 7 {
+                                    defs.insert(inst_id, Def::Shl(lhs, rhs));
+                                } else if ops[2] == 8 {
+                                    defs.insert(inst_id, Def::LShr(lhs, rhs));
                                 }
                                 inst_id += 1;
                             }
@@ -20444,12 +20655,19 @@ mod s_buffer_load_tests {
                                 if name == "dx.op.rawBufferLoad.f32" {
                                     raw_loads.push((args[2], args[4]));
                                 }
+                                if name == "dx.op.cbufferLoadLegacy.i32" {
+                                    cbuffer_rows.push(args[2]);
+                                }
                                 if !func_void.get(&callee).copied().unwrap_or(false) {
                                     defs.insert(inst_id, Def::Call(name, args));
                                     inst_id += 1;
                                 }
                             }
-                            3 | 16 | 20 | 26 | 28 | 29 | 38 | 43 | 46 => {
+                            26 => {
+                                defs.insert(inst_id, Def::Extract(inst_id - ops[0] as u32));
+                                inst_id += 1;
+                            }
+                            3 | 16 | 20 | 28 | 29 | 38 | 43 | 46 => {
                                 inst_id += 1;
                             }
                             _ => {}
@@ -20461,7 +20679,8 @@ mod s_buffer_load_tests {
             }
         }
 
-        raw_loads
+        let rows = cbuffer_rows.iter().map(|id| const_int.get(id).copied()).collect();
+        let raw = raw_loads
             .into_iter()
             .map(|(addr_id, mask_id)| {
                 let mask = *const_int.get(&mask_id).expect("constant rawBufferLoad mask") as u8;
@@ -20553,7 +20772,26 @@ mod s_buffer_load_tests {
                     const_offset,
                 }
             })
-            .collect()
+            .collect();
+        // Follow the row operand itself. An unrelated load (e.g. the UAV
+        // binding) can already have requested the host zero.
+        let group_row_with_zero = cbuffer_rows.iter().any(|row| {
+            if let Some(Def::LShr(sum, shift)) = defs.get(row)
+                && const_int.get(shift) == Some(&4)
+                && let Some(Def::Add(group, bytes)) = defs.get(sum)
+                && let Some(Def::Call(name, _)) = defs.get(group)
+                && name == "dx.op.groupId.i32"
+                && let Some(Def::Shl(zero, scale)) = defs.get(bytes)
+                && const_int.get(scale) == Some(&4)
+                && let Some(Def::Extract(load)) = defs.get(zero)
+                && let Some(Def::Call(op, args)) = defs.get(load)
+                && op == "dx.op.cbufferLoadLegacy.i32"
+            {
+                return const_int.contains_key(&args[2]);
+            }
+            false
+        });
+        Loads { raw, rows, group_row_with_zero }
     }
 
     enum OffsetKind {
@@ -20563,6 +20801,9 @@ mod s_buffer_load_tests {
         DynamicShifted(u8),
         /// Dynamic `s0 & mask` (upper-bounded by `mask`).
         DynamicMasked(u32),
+        /// Group Y as the byte address, without any root-constant reads.
+        GroupScalar,
+        GroupVector,
         /// Constant offset (`soffset = NULL`).
         Constant,
     }
@@ -20574,6 +20815,17 @@ mod s_buffer_load_tests {
         offset_kind: OffsetKind,
         resource_heap: bool,
     ) -> Vec<RawLoadInfo> {
+        inspect_raw_f32_loads(&s_buffer_load_dxil(op, count, offset, offset_kind, resource_heap, ResourceType::Srv))
+    }
+
+    fn s_buffer_load_dxil(
+        op: u8,
+        count: u8,
+        offset: u32,
+        offset_kind: OffsetKind,
+        resource_heap: bool,
+        kind: ResourceType,
+    ) -> Vec<u8> {
         // s0..s3: root constants (s0 = dynamic index)
         // s4: UAV output table -> s[8:11]
         // s6: SRV table or ResourceHeap -> s[16:19]
@@ -20581,7 +20833,9 @@ mod s_buffer_load_tests {
         let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
         words.extend_from_slice(&s_load_dwordx4(8, 4));
         words.extend_from_slice(&s_load_dwordx4(16, 6));
+        let group = matches!(offset_kind, OffsetKind::GroupScalar | OffsetKind::GroupVector);
         let soffset = match offset_kind {
+            OffsetKind::GroupScalar | OffsetKind::GroupVector => 12,
             OffsetKind::DynamicUnconstrained => 0,
             OffsetKind::DynamicShifted(shift) => {
                 words.push(s_lshl_b32(12, 0, shift));
@@ -20593,11 +20847,16 @@ mod s_buffer_load_tests {
             }
             OffsetKind::Constant => 125, // NULL
         };
-        words.extend_from_slice(&s_buffer_load(op, 32, 16, soffset, offset));
-        for k in 1..count {
-            words.push(s_xor_b32(32, 32, 32 + k));
+        if matches!(offset_kind, OffsetKind::GroupVector) {
+            // buffer_load_dword v0, off, s[16:19], s12
+            words.extend_from_slice(&[0x38 << 26 | 0x0c << 18, 12 << 24 | 4 << 16]);
+        } else {
+            words.extend_from_slice(&s_buffer_load(op, 32, 16, soffset, offset));
+            for k in 1..count {
+                words.push(s_xor_b32(32, 32, 32 + k));
+            }
+            words.push(v_mov_b32(0, 32));
         }
-        words.push(v_mov_b32(0, 32));
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
@@ -20613,7 +20872,7 @@ mod s_buffer_load_tests {
         }];
         if !resource_heap {
             used.push(UsedResource {
-                kind: ResourceType::Srv,
+                kind,
                 root: RootType::Table,
                 table_offset_dwords: 0,
                 lower_bound: 0,
@@ -20660,7 +20919,7 @@ mod s_buffer_load_tests {
             ],
             used,
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 7 << 1,
+                rsrc2: if group { 12 << 1 | 1 << 8 } else { 7 << 1 },
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -20685,7 +20944,82 @@ mod s_buffer_load_tests {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
         }
-        inspect_raw_f32_loads(&shader.dxil)
+        shader.dxil
+    }
+
+    fn with_user_zero<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<bool>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                super::TEST_USER_ZERO.set(self.0);
+            }
+        }
+        let _restore = Restore(super::TEST_USER_ZERO.replace(Some(enabled)));
+        f()
+    }
+
+    fn check_computed_cbv(kind: fn() -> OffsetKind) {
+        for enabled in [false, true] {
+            let dxil = with_user_zero(enabled, || {
+                s_buffer_load_dxil(0x08, 1, 0, kind(), false, ResourceType::Cbv)
+            });
+            let loads = inspect_loads(&dxil);
+            assert_eq!(loads.group_row_with_zero, enabled, "{loads:?}");
+        }
+    }
+
+    #[test]
+    fn promoted_cbv_scalar_dword_adds_zero_in_bytes_before_selecting_the_row() {
+        check_computed_cbv(|| OffsetKind::GroupScalar);
+    }
+
+    #[test]
+    fn promoted_cbv_vector_dword_adds_zero_in_bytes_before_selecting_the_row() {
+        check_computed_cbv(|| OffsetKind::GroupVector);
+    }
+
+    #[test]
+    fn promoted_cbv_rows_are_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        let rows = |zero: bool, kind: OffsetKind| with_user_zero(zero, || {
+            // A vector of four from row 2 of the table's constant buffer.
+            inspect_loads(&s_buffer_load_dxil(0x0a, 4, 32, kind, false, ResourceType::Cbv)).rows
+        });
+        // Without the zero the code names row 2: what NVIDIA's driver may answer stale.
+        assert!(rows(false, OffsetKind::Constant).contains(&Some(2)));
+        for kind in [|| OffsetKind::Constant, || OffsetKind::DynamicShifted(4)] {
+            let (plain, rows) = (rows(false, kind()), rows(true, kind()));
+            // The one row the code still names is the zero's own.
+            assert_eq!(rows.iter().flatten().count(), 1, "{rows:?}");
+            assert!(rows.iter().any(Option::is_none), "{rows:?}");
+            // And its load is the only one more: a row's dwords still share one.
+            assert_eq!(rows.len(), plain.len() + 1, "{plain:?} {rows:?}");
+        }
+    }
+
+    #[test]
+    fn the_quad_mask_row_is_unknown_to_the_driver_where_the_host_zero_is_wanted() {
+        // A container whose one part, `OSG1`, writes SV_Position (float4) at row 0.
+        let mut part: Vec<u8> = [1u32, 8, 0, 40, 0, 1, 3, 0, 0xf, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        part.extend(b"SV_Position\0");
+        let mut first = b"DXBC".to_vec();
+        first.extend([0; 16]);
+        for v in [1, 44 + part.len() as u32, 1, 36] {
+            first.extend(v.to_le_bytes());
+        }
+        first.extend(b"OSG1");
+        first.extend((part.len() as u32).to_le_bytes());
+        first.extend(part);
+        let emit = |zero| with_user_zero(zero, || crate::emit::quad_mask_ps(&first).unwrap());
+        let (plain, zeroed) = (emit(false), emit(true));
+        assert_eq!(inspect_loads(&plain.dxil).rows, [Some(0)]);
+        assert_eq!(inspect_loads(&zeroed.dxil).rows, [Some(0), None]);
+        let dwords = |h: &crate::emit::HostShader| h.user_data.iter().map(|u| (u.index, u.root)).collect::<Vec<_>>();
+        let (mask, zero) = (RootType::Other(super::super::shader::USER_QUAD_MASK), RootType::Other(super::super::shader::USER_ZERO));
+        assert_eq!(dwords(&plain), [(0, mask)]);
+        assert_eq!(dwords(&zeroed), [(0, mask), (1, zero)]);
+        if let Ok(mut v) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            v.validate(&mut zeroed.dxil.clone()).expect("DXIL validation failed");
+        }
     }
 
     #[test]

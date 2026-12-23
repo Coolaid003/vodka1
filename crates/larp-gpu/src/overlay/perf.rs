@@ -17,6 +17,15 @@ pub enum Size {
 }
 
 impl Size {
+    pub fn from_env(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(Self::Off),
+            "mini" | "small" | "simple" => Some(Self::Simple),
+            "1" | "on" | "true" | "yes" | "full" | "2" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
     pub fn of(n: u32) -> Size {
         match n % 3 {
             1 => Size::Simple,
@@ -37,11 +46,8 @@ fn toggles() -> u32 {
     if t != UNREAD {
         return t;
     }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "off" => Size::Off,
-        "mini" | "small" | "simple" => Size::Simple,
-        _ => Size::Full,
-    };
+    let start = std::env::var("LARP_PERF_OVERLAY").ok()
+        .and_then(|text| Size::from_env(&text)).unwrap_or(Size::Off);
     let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
     TOGGLES.load(Ordering::Acquire)
 }
@@ -51,14 +57,21 @@ pub(super) fn panel_open() -> bool {
     Size::of(toggles()) != Size::Off
 }
 
-/// Cycles the performance overlay: Off -> Simple -> Full -> Off.
-pub fn toggle() {
+pub fn size() -> Size {
+    Size::of(toggles())
+}
+
+/// Keep the sampler generation increasing even when selecting a smaller panel.
+pub fn set_size(target: Size) {
     toggles();
-    // Under the sampler's lock, so that a panel being made as it is hidden
-    // is not shown after.
     let mut held = sampler::lock();
-    let next = TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    match Size::of(next) {
+    let current = TOGGLES.load(Ordering::Acquire);
+    let step = (target as u32 + 3 - current % 3) % 3;
+    if step == 0 {
+        return;
+    }
+    let next = TOGGLES.fetch_add(step, Ordering::AcqRel).wrapping_add(step);
+    match target {
         Size::Off => {
             *held = None;
             sampler::clear();
@@ -687,7 +700,7 @@ mod sampler {
         }
 
         fn view(&self) -> PerfView {
-            self.view_with(FrameGen::now(), advisor::latest())
+            self.view_with(FrameGen::now(), advisor::panel_diagnosis(Size::of(self.toggles)))
         }
 
         fn view_with(&self, fg: FrameGen, diagnosis: Option<advisor::Diagnosis>) -> PerfView {
@@ -745,6 +758,7 @@ mod sampler {
             WarpState::BlockedByFg => ("Incompatible frame generation", true),
             WarpState::FieldRefused => ("Warp rejected", true),
             WarpState::Stretched => ("Off while stretched", false),
+            WarpState::NoUiPlane => ("Off without UI plane", false),
             WarpState::CalibratingMouse => ("Calibrating mouse", false),
             WarpState::Active => return FrameWarp::Active {
                 input_age_ms: fw.age_ms,
@@ -763,6 +777,61 @@ mod sampler {
         use crate::hostmem::{Account, POOLS, Pool};
         use crate::overlay::advisor::{Diagnosis, VramFix};
         use larp_overlay::perf::Lows;
+
+        #[test]
+        fn set_size_advances_toggles_monotonically_and_clears_when_off() {
+            const CHILD: &str = "LARP_TEST_PERF_SET_SIZE";
+            if std::env::var_os(CHILD).is_none() {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CHILD, "1")
+                    .env_remove("LARP_PERF_OVERLAY")
+                    .output()
+                    .unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed;"),
+                    "{stdout}{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                return;
+            }
+
+            assert_eq!(super::super::size(), Size::Off);
+            let t0 = toggles();
+            super::super::set_size(Size::Off);
+            assert_eq!(TOGGLES.load(Ordering::Acquire), t0);
+
+            super::super::set_size(Size::Full);
+            assert_eq!(super::super::size(), Size::Full);
+            let t1 = TOGGLES.load(Ordering::Acquire);
+            assert!(t1 > t0);
+
+            {
+                let mut held = lock();
+                *held = Some(Sampler::new(t1, Instant::now()));
+            }
+            super::super::set_size(Size::Simple);
+            assert_eq!(super::super::size(), Size::Simple);
+            let t2 = TOGGLES.load(Ordering::Acquire);
+            assert!(t2 > t1);
+            assert_eq!(lock().as_ref().unwrap().toggles, t2);
+
+            super::super::set_size(Size::Simple);
+            assert_eq!(TOGGLES.load(Ordering::Acquire), t2);
+
+            super::super::set_size(Size::Full);
+            assert_eq!(super::super::size(), Size::Full);
+            let t3 = TOGGLES.load(Ordering::Acquire);
+            assert!(t3 > t2);
+            assert_eq!(lock().as_ref().unwrap().toggles, t3);
+
+            super::super::set_size(Size::Off);
+            assert_eq!(super::super::size(), Size::Off);
+            let t4 = TOGGLES.load(Ordering::Acquire);
+            assert!(t4 > t3);
+            assert!(lock().is_none());
+        }
 
         #[test]
         fn graph_retains_twelve_seconds_across_rates_and_snapshots() {
@@ -901,6 +970,21 @@ mod sampler {
             s.switch_session(Size::Full as u32);
             assert_eq!(s.view_with(fg, Some(cap)).limiter, cap.limiter());
             assert!(s.view_with(fg, Some(Diagnosis::Measuring)).limiter.is_none());
+        }
+
+        #[test]
+        fn frame_warp_reports_missing_ui_plane_as_non_problem_note() {
+            let stats = crate::framewarp::OverlayStats {
+                state: crate::framewarp::WarpState::NoUiPlane,
+                with_fg: true,
+                gpu_us: 0,
+                age_ms: 0.0,
+                warp_deg: 0.0,
+            };
+            assert_eq!(
+                frame_warp(stats),
+                FrameWarp::Note { text: "Off without UI plane".into(), problem: false }
+            );
         }
 
         #[test]

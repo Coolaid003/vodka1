@@ -15,7 +15,7 @@ export type Language =
   | 'tr'
   | 'ja'
   | 'ko'
-export type Tab = 'Play' | 'Settings' | 'Saves' | 'Mods' | 'System' | 'Logs'
+export type Tab = 'Play' | 'Settings' | 'Benchmark' | 'Saves' | 'Mods' | 'System' | 'Logs'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'display' | 'controls' | 'game' | 'launcher' | 'advanced' | 'experimental' | 'keybinds' | 'version'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -51,19 +51,21 @@ export interface LaunchOptions {
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
-  perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
   autoRuntimes: boolean
   gameLanguage: string
   ultrawide: boolean
   disableNativeMods: boolean
+  noLetterbox: boolean
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
+  steadierSound: boolean
   weatherFix: boolean
   rainFix: boolean
   gpuCrashDiagnostics: boolean
+  gpuCrashAuto: boolean
   dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
   dsTriggerStrength: string
@@ -116,6 +118,7 @@ export interface PlatformFacts {
 
 export interface Config {
   linux?: LinuxOptions
+  rainFixDefaultV090: boolean
   rememberWindowState: boolean
   paths: Paths
   launch: LaunchOptions
@@ -252,6 +255,8 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
+  aircraftBumperYaw: boolean
+  aircraftTenkeyless: boolean
   autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
@@ -313,6 +318,12 @@ export interface SetupOutcome {
 export interface SaveSource {
   dataDir: string
   label: string
+  /** Only those the game shows. */
   slots: number
+  otherProfiles: number
   newest: number
+  /** The folder in use has no saves that an import would replace. */
+  importable: boolean
+  /** False for a folder used before on a network or removable drive. */
+  checked: boolean
 }

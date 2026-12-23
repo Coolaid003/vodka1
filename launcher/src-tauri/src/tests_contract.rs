@@ -68,9 +68,10 @@ pub(crate) fn isolated(setup: impl FnOnce(&mut Command, &Path), check: impl FnOn
 #[test]
 #[cfg(windows)]
 fn empty_config_has_the_windows_wire_defaults() {
-    let defaults: serde_json::Value = serde_json::from_str(
+    let mut defaults: serde_json::Value = serde_json::from_str(
         r#"{
         "activeProfile": "Default", "profiles": {},
+        "rainFixDefaultV090": true,
         "language": "auto",
         "rememberWindowState": true,
         "theme": {"preset": "ember", "colors": {}},
@@ -84,10 +85,11 @@ fn empty_config_has_the_windows_wire_defaults() {
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
-            "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
-            "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
+            "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
+            "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
-            "weatherFix": false, "rainFix": false, "gpuCrashDiagnostics": false,
+            "steadierSound": false, "weatherFix": false, "rainFix": true, "gpuCrashDiagnostics": false,
+            "gpuCrashAuto": true,
             "dsInput": "auto", "dsTriggers": true, "dsTriggerStrength": "strong",
             "dsLightbar": "dynamic", "dsHaptics": true, "dstorageCacheGb": null,
             "useMfgUnlocker": true, "mfgUnlocker": ""
@@ -96,6 +98,8 @@ fn empty_config_has_the_windows_wire_defaults() {
     )
     .unwrap();
     assert_eq!(to_value(Config::default()).unwrap(), defaults);
+    // Deserializing a legacy file leaves the migration pending until Config::load.
+    defaults["rainFixDefaultV090"] = json!(false);
     assert_eq!(
         to_value(serde_json::from_str::<Config>("{}").unwrap()).unwrap(),
         defaults
@@ -275,6 +279,19 @@ fn launcher_palettes_and_legacy_colors_round_trip() {
 }
 
 #[test]
+fn retired_mission_choices_never_hide_saved_preferences() {
+    let temp = tempfile::tempdir().unwrap();
+    for choice in ["catering", "scriptRead", "unknown"] {
+        let saved = json!({"missionGuard": choice, "language": "de", "launch": {"steadierSound": true}});
+        fs::write(temp.path().join("launcher-config.json"), saved.to_string()).unwrap();
+        let config = Config::read_saved(temp.path()).unwrap().unwrap();
+        assert_eq!(config.language, "de");
+        assert!(config.launch.steadier_sound);
+        assert!(serde_json::to_value(config).unwrap().get("missionGuard").is_none());
+    }
+}
+
+#[test]
 fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -282,6 +299,7 @@ fn unknown_json_survives_a_clean_read_but_is_dropped_on_rewrite() {
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
     let mut input = json!({
+        "rainFixDefaultV090": true,
         "future": {"value": 1}, "launch": {"future": 2},
         "paths": {"larpExe": exe, "future": 3}, "theme": {"future": 4}
     });

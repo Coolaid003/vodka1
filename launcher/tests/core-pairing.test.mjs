@@ -135,3 +135,33 @@ test('all launcher catalogs cover the native navigation and pairing messages', a
     }
   }
 })
+
+test('changing game folders rechecks both a missing file and its recovery without changing tabs', async () => {
+  const s = fixture()
+  s.tab = 'Settings'
+  s.flushPendingWrites = s.refreshBindings = s.drawSettingsTabContent = () => {}
+  s.bindingsRevision = 0
+  for (const [path, status] of [['incomplete', 'bad'], ['complete', 'ok']]) {
+    s.scanning = [{ id: 'gamefiles', status }]
+    assert.equal(await s.changePath('gameDir', path), true, String(s.error))
+    await tick()
+    assert.equal(s.setupChecks?.[0]?.status, status)
+    assert.equal(s.tab, 'Settings')
+  }
+  assert.equal(s.calls.filter(c => c === 'pc_checks').length, 2)
+  assert.ok(!s.calls.includes('runtime_status'))
+})
+
+test('a failed write keeps the shader folder, also for a later save and a second click', async () => {
+  const s = fixture()
+  s.failSave = true
+  assert.equal(await s.changePath('shaderReplace', ''), false)
+  assert.equal(s.error.message, 'write refused')
+  assert.equal(s.config.paths.shaderReplace, 'custom')
+  s.failSave = false
+  await s.saveConfig()
+  assert.equal(s.saved.paths.shaderReplace, 'custom', 'an unrelated save must not carry the failed change')
+  assert.equal(await s.changePath('shaderReplace', ''), true)
+  assert.equal(s.saved.paths.shaderReplace, '')
+  assert.equal(s.config.paths.shaderReplace, '')
+})

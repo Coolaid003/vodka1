@@ -4,6 +4,7 @@ import test from 'node:test'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 import { fovSlider, friendlyDescriptions, hdrSliderFields, percentageKeys, segmentedTitleControls, titleSwitchOff } from '../src/controls.ts'
+import { bindingKeyId, shortcutConflict } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
 import { vendor } from '../src/runtimePlan.ts'
 
@@ -31,7 +32,7 @@ function launcher(hardware, saved) {
       ['frame_generation', { key: 'frame_generation', label: 'Frame generation' }], ['frame_generator', { key: 'frame_generator', label: 'Frame generator' }],
       ['hdr', { label: 'HDR' }], ['display_mode', { label: 'Display mode' }], ['texture_detail', { label: 'Texture detail' }],
     ]),
-    settingCopy, friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
+    bindingKeyId, shortcutConflict, settingCopy, friendlyDescriptions, hdrSliderFields, segmentedTitleControls, titleSwitchOff, t: text => text, flashes: [],
     vendor, hardware, hardwarePending: true,
     flushSettingWrites(message) {
       state.flashes.push(message)
@@ -46,6 +47,41 @@ function launcher(hardware, saved) {
   script.runInContext(createContext(state))
   return state
 }
+
+test('the overlay can still take F5 through F8, including the default first-person key', () => {
+  for (const key of ['f5', 'f6', 'f7', 'f8']) {
+    const app = launcher(undefined, {})
+    app.saveTitleSetting('panel_key', key)
+    assert.deepEqual(app.batch, { panel_key: key })
+    assert.equal(shortcutConflict(app.values, key), true)
+  }
+  assert.equal(shortcutConflict({ panel_key: 'f7' }, 'f7', 'first_person_key'), false)
+})
+
+test('reset restores a shortcut even if an action now uses its default key', () => {
+  const app = launcher(undefined, { panel_key: 'f12', first_person_key: 'off' })
+  app.bindingsState = { keys: { MoveUp: ['0x78'], MoveDown: ['F7'] } }
+  for (const [key, defaultDetail] of [['panel_key', 'f9'], ['first_person_key', 'f7']]) {
+    app.definitions.set(key, { key, defaultDetail })
+    app.saveTitleSetting(key, 'default')
+    assert.deepEqual(app.batch, { [key]: 'default' })
+    assert.equal(app.values[key], undefined)
+  }
+})
+
+test('the camera hint advertises F7 only while it switches views', () => {
+  const app = launcher(undefined, {})
+  Object.assign(app, {
+    config: { launch: {} }, icons: {}, tx: String, esc: String, percentageKeys,
+    displayChoice: app.settingValue, isTitleModified: () => false, renderSwitch: () => '',
+  })
+  const render = () => app.renderTitleSettingRow({ key: 'first_person', label: 'First-person view' })
+  assert.match(render(), /F7/)
+  app.values.panel_key = 'f7'
+  assert.doesNotMatch(render(), /F7/)
+  app.values = { first_person_key: 'off' }
+  assert.doesNotMatch(render(), /F7/)
+})
 
 const intel = { vendorId: 0x8086 }, amd = { vendorId: 0x1002 }, nvidia = { vendorId: 0x10de }
 
@@ -176,6 +212,27 @@ test('Auto preserves the multiplier on NVIDIA and unknown GPUs, and valid choice
   }
 })
 
+test('Raw reflections can be changed only on NVIDIA with DLSS and Ray Reconstruction on', () => {
+  const dim = (gpu, values) =>
+    Object.assign(launcher(gpu, values), {
+      config: { launch: {} }, t: (text, ...args) => text.replace(/\{(\d)\}/g, (_, i) => args[i]),
+    }).getFieldDimState('raw_reflections')
+  for (const upscaler of ['default', 'dlss']) {
+    assert.ok(!dim(nvidia, { upscaler, ray_reconstruction: 'on' })?.disabled, upscaler)
+  }
+  for (const upscaler of ['fsr', 'xess', 'off']) {
+    assert.equal(dim(nvidia, { upscaler, ray_reconstruction: 'on' }).offHint, 'Only when Upscaler is set to DLSS or Auto.')
+  }
+  for (const rr of ['default', 'off']) {
+    const off = dim(nvidia, { upscaler: 'dlss', ray_reconstruction: rr, raw_reflections: 'on' })
+    assert.equal(off.disabled, true)
+    assert.match(off.offHint, /Turn on .*Ray Reconstruction.* first/)
+  }
+  for (const gpu of [amd, intel]) {
+    assert.equal(dim(gpu, { upscaler: 'dlss', ray_reconstruction: 'on' }).disabled, true)
+  }
+})
+
 test('manual multipliers and INT8 changes save only the effective unlocker and refresh its warning', () => {
   for (const arch of ['ada', 'blackwell', 'ampere', 'turing']) {
     const app = launcher({ ...nvidia, arch }, { neural_rendering: 'on' })
@@ -208,16 +265,16 @@ test('manual multipliers and INT8 changes save only the effective unlocker and r
     // With openNR on, the unlocker loads only for a saved DLSS choice.
     assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'off'
-    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'on'
     assert.equal(app.neuralRenderingWarning(), '')
     app.saveSegmentedSetting('frame_generator', 'dlss')
     assert.equal(launch.useMfgUnlocker, older)
     app.saveSegmentedSetting('frame_generation', 'default')
-    assert.equal(launch.useMfgUnlocker, older, 'RTX 20/30 stay ready while frame generation is off')
+    assert.equal(launch.useMfgUnlocker, older, 'keep the preference for the next DLSS launch')
     assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'off'
-    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, !older)
+    assert.equal(app.getFieldDimState('useMfgUnlocker').disabled, true)
     app.values.neural_rendering = 'on'
     assert.equal(app.neuralRenderingWarning(), '')
     launch.useMfgUnlocker = false
@@ -270,6 +327,7 @@ test('HDR controls remain gated and use the runtime choices in the split rendere
 test('save feedback follows non-default option labels and retains ordinary Auto labels', () => {
   for (const [key, value, label] of [
     ['texture_detail', '1 level down', 'Half'], ['texture_detail', '2 levels down', 'Quarter'],
+    ['panel_key', 'f12', 'F12'], ['panel_key', 'pageup', 'Page Up'], ['panel_key', 'off', 'Off'],
     ['perf_alerts', 'always', 'Always'], ['upscaler', 'off', 'Game Default (TAAU)'], ['taa', '0', 'Off'], ['taa', '1', 'On'], ['taa', '2', 'On (alternate)'], ['motion_blur', 'default', 'Auto'],
   ]) {
     const app = launcher(nvidia, {})
@@ -308,6 +366,7 @@ test('Neural Rendering recognizes only explicitly branded RTX workstation models
     'RTX PRO 3000 Blackwell Laptop GPU', 'RTX PRO 4000 Blackwell SFF Edition', 'RTX PRO 4500 Blackwell',
     ' nvidia RTX pro  5000 Blackwell Generation Laptop GPU ', 'NVIDIA RTX PRO 6000 Blackwell Workstation Edition',
     'RTX PRO 6000 Blackwell Max-Q Workstation Edition',
+    'NVIDIA RTX PRO 5000 48GB Blackwell', 'NVIDIA RTX PRO 5000 72GB Blackwell',
   ]) assert.equal(app.neuralRenderingGpu(name), true, name)
   for (const name of [
     'GeForce RTX 5000', 'RTX 5000', 'RTX 4000 SFF', 'GeForce RTX 5000 Ada', 'NVIDIA Quadro RTX 5000',
@@ -315,7 +374,8 @@ test('Neural Rendering recognizes only explicitly branded RTX workstation models
     'RTX A4500 Blackwell', 'RTX 5000 SFF Ada Generation', 'RTX 5000 AdaFake', 'RTX 5000 Ada GenerationX',
     'RTX 9000 Ada Generation', 'RTX PRO 6000', 'RTX PRO 6000 Ada Generation', 'RTX PRO 6000 BlackwellFake',
     'RTX PRO 6000 Blackwell Server Edition', 'RTX PRO 6000 Blackwell Workstation Edition Laptop GPU',
-    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell', '',
+    'RTX PRO 60000 Blackwell', 'RTX PRO 7000 Blackwell', 'RTX 5000 Blackwell',
+    'RTX PRO 5000 72 GB Blackwell', 'RTX PRO 5000 96GB Blackwell', 'RTX PRO 4000 72GB Blackwell', '',
   ]) assert.equal(app.neuralRenderingGpu(name), false, name)
 })
 
@@ -402,6 +462,45 @@ test('FSR and XeSS block Frame Warp only while generating frames and allow clear
       assert.equal(saved.getFieldDimState('frame_warp').disabled, false, frame_generator)
     }
   }
+})
+
+test('a saved Frame Warp preference says it is paused without upscaling and stays switchable', () => {
+  const pausedHint = 'Frame Warp is paused with TAAU. Choose DLSS, FSR or XeSS.'
+  const upscalerHint = 'Choose DLSS, FSR or XeSS to adjust this.'
+  const generatorHint = 'Frame Warp with Frame Generation requires DLSS Frame Generation.'
+  const app = launcher(nvidia, { upscaler: 'dlss', frame_generator: 'fsr', frame_generation: '2x', frame_warp: 'on' })
+  app.config = { launch: {} }
+  // The handlers run in another realm, so compare plain copies.
+  const dim = (target, key) => ({ ...target.getFieldDimState(key) })
+  const warp = () => dim(app, 'frame_warp')
+  const reach = () => dim(app, 'frame_warp_reach')
+  // The Frame Generation row already warns about the generator, so the switch does not repeat it.
+  assert.deepEqual(warp(), { disabled: false })
+  assert.deepEqual(reach(), { disabled: true, offHint: generatorHint })
+  // Both requirements fail: the switch says it is paused and reach names the upscaler first.
+  app.saveTitleSetting('upscaler', 'off')
+  assert.deepEqual(warp(), { disabled: false, offHint: pausedHint })
+  assert.deepEqual(reach(), { disabled: true, offHint: upscalerHint })
+  app.saveTitleSetting('frame_generation', 'off')
+  assert.deepEqual(warp(), { disabled: false, offHint: pausedHint })
+  assert.deepEqual(reach(), { disabled: true, offHint: upscalerHint })
+  for (const upscaler of ['default', 'dlss', 'fsr', 'xess']) {
+    app.saveTitleSetting('upscaler', upscaler)
+    assert.deepEqual(warp(), { disabled: false }, upscaler)
+    assert.deepEqual(reach(), { disabled: false }, upscaler)
+  }
+  assert.equal(app.settingValue('frame_warp'), 'on')
+  // Once switched off, the existing requirement hints return.
+  app.saveTitleSetting('upscaler', 'off')
+  app.saveTitleSetting('frame_warp', 'off')
+  assert.deepEqual(warp(), { disabled: true, offHint: upscalerHint })
+  app.saveTitleSetting('upscaler', 'dlss')
+  assert.deepEqual(warp(), { disabled: false })
+  assert.deepEqual(reach(), { disabled: true, offHint: 'Turn on {0} first.' })
+  // Other GPUs keep their existing behavior: the saved switch stays clearable without a pause note.
+  const other = launcher(amd, { upscaler: 'off', frame_warp: 'on' })
+  other.config = { launch: {} }
+  assert.deepEqual(dim(other, 'frame_warp'), { disabled: false })
 })
 
 test('Frame Warp reports GPU and upscaler requirements before generator conflicts', () => {
@@ -537,4 +636,69 @@ test('a failed close flush keeps the window open, skips finish_close, and lets a
   // Second close after failure exits without getting stuck forever.
   await app.runAction('win-close')
   assert.equal(app.calls.at(-1), 'finish_close')
+})
+
+test('Neural Rendering live tuning controls expose passes, style, strength, detail and preset options', () => {
+  const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
+  const dim = (gpu, saved = {}) => {
+    const app = launcher(gpu, saved)
+    app.config = { launch: {} }
+    app.boot = { platform: { runnerChoices: [] } }
+    app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
+    return key => app.getFieldDimState(key).disabled
+  }
+  assert.deepEqual(segmentedTitleControls.neural_rendering_passes.map(o => o.value), ['default', '2x', '3x'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_style.map(o => o.value), ['default', 'standard', 'cinematic'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_strength.map(o => o.value), ['default', '80%', '60%', '40%', '20%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_detail.map(o => o.value), ['default', '75%', '50%', '25%', '0%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_local_tone.map(o => o.value), ['default', '25%', '50%', '75%', '100%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_skin_detail.map(o => o.value), ['default', '0%', '25%', '50%', '75%', '100%'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_auto_mask.map(o => o.value), ['default', 'off'])
+  assert.deepEqual(segmentedTitleControls.neural_rendering_preset.map(o => o.value), ['default', 'A', 'B'])
+  for (const child of [
+    'neural_rendering_passes',
+    'neural_rendering_style',
+    'neural_rendering_strength',
+    'neural_rendering_detail',
+    'neural_rendering_local_tone',
+    'neural_rendering_skin_detail',
+    'neural_rendering_auto_mask',
+    'neural_rendering_preset',
+  ]) {
+    assert.equal(dim(amd, { upscaler: 'fsr', neural_rendering: 'on' })(child), true, child)
+    assert.equal(dim(rtx, { upscaler: 'dlss' })(child), true, child)
+    assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
+    assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
+  }
+})
+
+test('Allow tearing shows the VSync precedence instead of rewriting either choice (#4933)', () => {
+  const app = launcher(nvidia, {})
+  const launch = { vsync: false, allowTearing: true }
+  Object.assign(app, {
+    hardwarePending: false, config: { launch }, tx: String, launchFields: [],
+    saveConfig: async () => {}, refreshSettingsViewPreservingFocus() {},
+  })
+  assert.equal(app.getFieldDimState('allowTearing').disabled, false)
+  // The runtime paces with VSync whenever LARP_VSYNC is set, so the tearing
+  // row is dimmed with an explanation while VSync is on. The saved value is
+  // never rewritten: settings and profiles saved with both on keep it,
+  // and trying VSync once no longer clears the tearing choice (#4933).
+  app.setLaunchOptionValue('vsync', true)
+  assert.equal(launch.allowTearing, true, 'turning VSync on keeps the saved tearing choice')
+  const dim = app.getFieldDimState('allowTearing')
+  assert.equal(dim.disabled, true)
+  assert.match(dim.offHint, /VSync/)
+  app.setLaunchOptionValue('vsync', false)
+  assert.equal(launch.allowTearing, true)
+  assert.equal(app.getFieldDimState('allowTearing').disabled, false, 'the row returns with its value after VSync is off')
+  // A config loaded with both on never goes through the click handler and
+  // still shows the dimmed row.
+  Object.assign(launch, { vsync: true, allowTearing: true })
+  assert.equal(app.getFieldDimState('allowTearing').disabled, true)
+  // Tearing already off stays off through a VSync round-trip.
+  Object.assign(launch, { vsync: false, allowTearing: false })
+  app.setLaunchOptionValue('vsync', true)
+  app.setLaunchOptionValue('vsync', false)
+  assert.equal(launch.allowTearing, false)
 })
