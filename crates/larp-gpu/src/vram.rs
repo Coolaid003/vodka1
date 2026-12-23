@@ -112,8 +112,9 @@ impl Settings {
             neural_rendering: get("neural_rendering"),
             neural_rendering_scale: get("neural_rendering_scale"),
             neural_rendering_passes: match get("neural_rendering_passes").as_str() {
-                "2x" => "2x".into(),
-                "3x" => "3x".into(),
+                "2" | "2x" => "2x".into(),
+                "3" | "3x" => "3x".into(),
+                "4" | "4x" => "4x".into(),
                 _ => single_pass(),
             },
             pro_detail: console == "series-x" && bvh == "ultra" && vehicles == "ultra",
@@ -322,22 +323,21 @@ impl Model {
                 };
         }
         if nvidia && enabled && s.neural_rendering == "on" && !cfg!(target_os = "linux") {
-            let nr = match s.neural_rendering_scale.as_str() {
-                "25%" => 0.25,
-                "50%" => 0.5,
-                "75%" => 0.75,
-                _ => 1.0,
-            };
+            let nr = s.neural_rendering_scale.strip_suffix('%')
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|percent| (25..=100).contains(percent))
+                .map_or(1.0, |percent| f64::from(percent) / 100.0);
             let work = pixels * nr * nr;
             let passes = match s.neural_rendering_passes.as_str() {
-                "2x" | "3x" if !allows_neural_stacking(adapter.dedicated_bytes) => 1,
+                "2x" | "3x" | "4x" if !allows_neural_stacking(adapter.dedicated_bytes) => 1,
                 "2x" => 2,
                 "3x" => 3,
+                "4x" => 4,
                 _ => 1,
             };
             c.neural = self.neural_pass_mib(work) * passes;
             if passes > 1 {
-                // Both extra passes share a single RGBA8 working surface.
+                // Additional passes alternate between two RGBA8 outputs.
                 c.neural += (work * 4.0 / 1048576.0).ceil() as i64;
             }
         }
@@ -391,6 +391,23 @@ mod tests {
         assert!(!allows_neural_stacking(0));
         assert!(!allows_neural_stacking(8 << 30));
         assert!(allows_neural_stacking(10 << 30));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    fn neural_estimate_tracks_intermediate_scale_percentages() {
+        let estimate = |scale: &str| {
+            let s = Settings::from_choices("series-x", "3840x2160", |key| match key {
+                "upscaler" => "dlss".into(),
+                "neural_rendering" => "on".into(),
+                "neural_rendering_scale" => scale.into(),
+                _ => "default".into(),
+            });
+            model().costs(&s, 20000, adapter(true)).neural
+        };
+        assert!(estimate("75%") < estimate("80%"));
+        assert!(estimate("80%") < estimate("100%"));
+        assert_eq!(estimate("24%"), estimate("100%"));
     }
 
     #[test]

@@ -1,7 +1,26 @@
-//! Compiles D3D12 Memory Allocator and the layer's two C functions over it (`d3d12ma/`), for
-//! `src/texheap.rs`. Only a Windows target has D3D12.
+//! Builds the D3D12 Memory Allocator shim and the embedded native HDR pack.
+
+fn native_hdr() {
+    // Cross builds retain the external-pack option without requiring a
+    // Windows SDK or Python on a non-Windows build host.
+    println!("cargo:rustc-check-cfg=cfg(native_hdr_embedded)");
+    if !cfg!(windows) || std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=../../scripts/native-hdr");
+    println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=PYTHON");
+    let status = std::process::Command::new(std::env::var_os("PYTHON").unwrap_or_else(|| "python".into()))
+        .args(["-I", "-B", "../../scripts/native-hdr/build.py", "--cargo"])
+        .arg(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"))
+        .status()
+        .expect("native HDR shaders require Python 3.10+ (set PYTHON to python.exe)");
+    assert!(status.success(), "native HDR shader build failed ({status})");
+    println!("cargo:rustc-cfg=native_hdr_embedded");
+}
 
 fn main() {
+    native_hdr();
     println!("cargo:rerun-if-changed=d3d12ma");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;

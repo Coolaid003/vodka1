@@ -83,14 +83,16 @@ On game version 1.0.2.1, turn on **First-person view** under **F10 → Display �
 
 ### HDR
 
-Turn on HDR in Windows, enable **HDR** in **Settings → Display**, then restart the game. Adjust the four sliders there or under **F10 → Display → Brightness and HDR** while playing. Each slider overrides the game’s HDR menu until you reset it to default.
+Turn on HDR in Windows, enable **HDR** in **Settings → Display**, then restart the game. Adjust the four sliders there or under **F10 → HDR → HDR output** while playing. Each slider overrides the game’s HDR menu until you reset it to default.
 
 - **Peak brightness** (`hdr_peak_brightness`) sets the brightest highlights. Match your display's peak brightness. Choose 400 to 2000 nits in steps of 100, or 2500, 3000 or 4000. The game defaults to 1000.
 - **Black level** (`hdr_black_level`) controls shadow depth. Lower values give deeper blacks.
 - **Picture brightness** (`hdr_brightness`) controls overall brightness within the peak limit. Both brightness and black level range from 0 to 100 in steps of 5 and default to 50.
 - **HUD brightness** (`hdr_paper_white`) sets the brightness of the HUD, menus and overlays. Choose 80, 100, 120, 150 (default), 180, 203, 250, 300, 400 or 500 nits. Direct `vodka.exe` launches also accept `LARP_HDR_PAPER_WHITE` from 80 to 500. The launcher clears this variable, so use the slider when launching from there.
 
-If the picture starts dim, change **Picture brightness** under **F10 → Display** and change it back. The game normally gets a one-frame black level adjustment shortly after the world appears to refresh its HDR settings. Set `LARP_HDR_REFRESH=0` to disable this startup workaround for troubleshooting.
+For additional controls, turn on **F10 → HDR → Advanced HDR** and restart. This optional [shader pack](scripts/native-hdr/README.md) starts with the **Original** curve and full game grading. You can switch to a Psycho or AgX preset and adjust the game's grading while playing. Turn Advanced HDR off and restart to restore the original shaders.
+
+If the picture starts dim, change **Picture brightness** under **F10 → HDR** with Advanced HDR off and change it back. The game normally gets a one-frame black level adjustment shortly after the world appears to refresh its HDR settings. Set `LARP_HDR_REFRESH=0` to disable this startup workaround for troubleshooting.
 
 ### Linux launcher
 
@@ -116,6 +118,10 @@ Run `.\vodka.exe config` to see the active data and cache paths. On Windows they
 ### DLSS 5 Neural Rendering
 
 Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Install the model under **System → Runtimes**. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
+
+Start with one pass at 100% scale. **Model input** offers **Scene** after Ray Reconstruction or Super Resolution, **Graded** with an approximation of the game’s tone mapping and grading using the latest completed lookup tables, and **Final image** on the finished frame. Graded falls back to Scene while lookup tables are unavailable.
+
+The model works on a bounded sRGB image in RGBA8 or optionally FP16 for HDR. Additional passes read the preceding result and keep separate histories, increasing GPU time and memory use. For HDR, **Display (RenoDX)** and **Custom** prepare the model input. **Bounded Ratio** (BT.709), **Bounded Ratio (BT.2020)** and **Direct** transfer the combined edit back to the original full-resolution image. These controls work independently of Advanced HDR.
 
 ### Native DLSS Frame Generation on RTX 20/30/40/50 (Built-in MFG-Unlocker)
 
@@ -332,7 +338,7 @@ Scheduling, pipeline retention and long-frame diagnostics incorporate work from 
 
 ## Build from source
 
-Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
+Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, an x64 DirectX Shader Compiler and [Python 3.10+](scripts/native-hdr/README.md) to build the embedded HDR shaders. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. Set `DXC` to select a specific compiler. The launcher also needs Node.js 24, pnpm 11 and WebView2. Install NSIS for the Windows installer.
 
 Run checks from the repository root in PowerShell. The launcher check installs the locked dependencies and builds the web UI before compiling the Tauri tests. These checks do not require game files.
 

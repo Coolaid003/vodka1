@@ -80,12 +80,14 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's.
     count: u32,
-    /// Dynamic slots from `dynamic_base` on: [`SINGLES`] in view heaps,
-    /// none in sampler heaps.
+    /// Dynamic slots from `dynamic_base` on: [`SINGLES`] less the optional
+    /// AgX LUT slot in view heaps, none in sampler heaps.
     dynamic: u32,
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// Only this heap's SRV, once installed. Never use another heap's index.
+    pub(crate) lut_slot: Option<u32>,
     sampler: bool,
     /// Fixed at adapter selection, just like the shader translation policy.
     pub(super) radeon_descriptor_holds: bool,
@@ -925,6 +927,10 @@ impl HostHeap {
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // Take the very last single, keeping the fixed heap and diagnostics
+        // indices, first list allocation and start of the staged region intact.
+        let lut = crate::tonemap::lut::view(dynamic_base, dynamic);
+        let dynamic = dynamic - u32::from(lut.is_some());
         let h = HostHeap {
             heap,
             cpu,
@@ -934,6 +940,7 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            lut_slot: lut.map(|(slot, _)| slot),
             sampler,
             radeon_descriptor_holds: crate::vendor::policy().radeon_descriptor_holds,
             cbv_stride_word: crate::vendor::policy().cbv_stride_word,
@@ -1000,6 +1007,14 @@ impl HostHeap {
         ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if let Some(shadow) = &h.shadow {
+            if let Some((slot, texture)) = lut {
+                // SAFETY: the typed, single-mip 3D texture needs a default SRV.
+                // Its fixed slot is in both heaps and never returned to a list.
+                unsafe { host.device.CreateShaderResourceView(texture, None, h.write_cpu(slot)) };
+                h.publish_slot(slot);
+                h.set_slot_shape(slot, srv_desc_shape(None, Some(texture)));
+                crate::tonemap::lut::published(slot);
+            }
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts, shadow);
             #[cfg(feature = "diagnostics")]
@@ -6722,6 +6737,24 @@ mod tests {
         assert_eq!(slots.clear_range_count(1026, 1026 + fit as usize * 48), fit * 48);
         assert_eq!(slots.take(slots.free as usize), Some(1026));
         assert_eq!(slots.take(1), None);
+    }
+
+    #[test]
+    fn lut_keeps_the_fixed_slots_and_excludes_only_the_last_single_when_loaded() {
+        for fixed in [1, 2] {
+            for lut in [false, true] {
+                let dynamic = SINGLES - u32::from(lut);
+                let mut slots = DynamicSlots::new(dynamic, fixed);
+                let run = slots.free - 1;
+                assert_eq!(slots.take(run as usize), Some(fixed as usize));
+                assert_eq!(slots.take(1), Some(dynamic as usize - 1));
+                assert_eq!(slots.take(1), None);
+                slots.clear_range_count(fixed as usize, dynamic as usize);
+                assert_eq!(slots.take(1), Some(fixed as usize));
+                assert_eq!(slots.take(run as usize), Some(fixed as usize + 1));
+                assert_eq!(slots.take(1), None);
+            }
+        }
     }
 
     #[test]

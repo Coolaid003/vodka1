@@ -9403,6 +9403,29 @@ impl State {
                 // SAFETY: an open list; `count` slots inside the bound sampler heap.
                 unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
             }
+            let mut graded_words = [0; 8];
+            if let Some((_, 0)) = stage.hdr_param {
+                crate::tonemap::fail(&stage.shader.hash);
+            } else if let Some((param, role)) = stage.hdr_param {
+                // Only the SRV in the bound view heap is valid for this draw.
+                let lut_slot = match self.heaps[0] {
+                    0 => None,
+                    h => crate::descriptor::heap(h as This).host().and_then(|heap| heap.lut_slot),
+                };
+                let words = crate::tonemap::constants(role, &stage.shader.hash, lut_slot);
+                graded_words = words;
+                // SAFETY: this pixel stage declares exactly eight DWORDs at param.
+                unsafe { self.sent.constants(list, compute, param, &words) };
+            }
+            // Stock SDR does not have an injected HDR root parameter.
+            if !compute && crate::dlss::nr::graded_requested()
+                && crate::graded_luts::due()
+                && crate::tonemap::COMPOSITES.contains(&stage.shader.hash.as_ref())
+                && let Some(&Root::Table(table)) = self.roots_ref(false).get(1)
+            {
+                let blend = self.probe_view_words(false, 1, 0x60 / 4, 0, 14);
+                crate::graded_luts::record(list, table, graded_words, &blend);
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let dwords = dwords as usize;
                 let mut stack_values = [const { std::mem::MaybeUninit::<u32>::uninit() }; 64];

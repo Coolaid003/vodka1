@@ -152,18 +152,28 @@ impl Opt {
     }
 
     fn text(&self, pick: Pick) -> String {
+        let key = self.def.key;
+        let label = |text: &'static str| match key {
+            "nr_model_input" => match text {
+                "scene" => "Scene",
+                "graded" => "Graded",
+                "final" => "Final image",
+                _ => text,
+            },
+            _ => text,
+        };
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
             }
-            Some(i) => self.def.choices[i].text.to_owned(),
+            Some(i) => label(self.def.choices[i].text).to_owned(),
             None if self.def.target == Target::UpscalerScale => {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
                 format!("default ({})", self.number(f64::from(scale)))
             }
-            None if let Some(ours) = layer_default(self.def) => format!("default ({ours})"),
+            None if let Some(ours) = layer_default(self.def) => format!("default ({})", label(ours)),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -189,6 +199,9 @@ struct State {
     path: PathBuf,
     file: file::File,
     opts: Vec<Opt>,
+    /// Shader pack actually loaded before the menu opened. A pending
+    /// choice or a failed load must not expose inactive tuning controls.
+    advanced_hdr: bool,
     menu: menu::Menu,
     /// The title's settings manager as the hooks found it, and whether its
     /// update is hooked (changes at once).
@@ -310,9 +323,19 @@ fn parse_upscaler_scale_env(s: &Setting, text: &str) -> Option<f64> {
         .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
 }
 
+fn override_name(def: &Setting) -> Option<&'static str> {
+    if def.target == Target::Hdr {
+        return larp_gpu::hdr::hdr_override().map(|(name, _, _)| name).or(def.env);
+    }
+    def.env
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
+    if s.target == Target::Hdr {
+        return larp_gpu::hdr::hdr_override().map(|(_, text, on)| (text.trim().to_owned(), f64::from(on)));
+    }
     let text = std::env::var(var).ok()?;
     let value = match s.target {
         Target::UpscalerScale => parse_upscaler_scale_env(s, &text),
@@ -389,14 +412,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::FirstPersonFov
         | Target::NeuralRendering
         | Target::NeuralRenderingScale
-        | Target::NeuralRenderingPasses
-        | Target::NeuralRenderingStyle
-        | Target::NeuralRenderingStrength
-        | Target::NeuralRenderingDetail
-        | Target::NeuralRenderingLocalTone
-        | Target::NeuralRenderingSkinDetail
-        | Target::NeuralRenderingAutoMask
-        | Target::NeuralRenderingPreset
+        | Target::NeuralRenderingTuning { .. }
+        | Target::HdrAdvanced
+        | Target::HdrControls
+        | Target::HdrMap { .. }
+        | Target::HdrGrade { .. }
         | Target::RainFix
         | Target::StickSensitivity(_)
         | Target::StickCurve(_)
@@ -450,11 +470,42 @@ fn note_frame_cap(fps: Option<f64>) {
     larp_gpu::overlay::advisor::note_frame_cap(fps.map(|v| v.round() as u32));
 }
 
+// F10 sends individual changes. Publish one coherent snapshot for the render thread.
+fn update_nr_experiment(key: &str, value: u32) -> bool {
+    const KEYS: [&str; 6] = [
+        "nr_input_mapping", "nr_precision", "nr_highlight_compression", "nr_shadow_lift",
+        "nr_reconstruction", "nr_black_protection",
+    ];
+    static VALUES: std::sync::Mutex<[u32; 6]> = std::sync::Mutex::new([0, 0, 50, 50, 0, 0]);
+    let Some(index) = KEYS.iter().position(|&name| name == key) else { return false };
+    let mut values = VALUES.lock().unwrap_or_else(|e| e.into_inner());
+    values[index] = value;
+    let [mapping, high, compression, lift, reconstruction, black] = *values;
+    larp_gpu::dlss::nr::ask_experiment(mapping, high != 0, compression, lift, reconstruction, black);
+    true
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(def: &Setting, value: Option<f64>) {
     use crate::modules::gameinput::sticks;
     use larp_gpu::reflex::{self, Mode};
+    // Keep saved tuning for the next opt-in. A stock or failed shader
+    // startup must also skip output grading, even with an old INI.
+    if matches!(def.target, Target::HdrMap { .. } | Target::HdrGrade { .. })
+        && !larp_gpu::tonemap::loaded_for_session()
+    {
+        return;
+    }
+    // Startup, live edits and Reset share the defaults shown by F10.
+    let value = match def.target {
+        Target::NeuralRenderingTuning { .. } | Target::HdrMap { .. }
+        | Target::HdrGrade { .. } => value.or_else(|| {
+            let default = def.target.layer_default()?;
+            def.choices.iter().find(|c| c.text == default).map(|c| c.value)
+        }),
+        _ => value,
+    };
     match def.target {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
@@ -476,16 +527,14 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
         Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
-        Target::NeuralRenderingPasses => larp_gpu::dlss::nr::ask_passes(value.map(|v| v as u32)),
-        Target::NeuralRenderingStyle => larp_gpu::dlss::nr::ask_style(value.map(|v| v as u32)),
-        Target::NeuralRenderingStrength => larp_gpu::dlss::nr::ask_strength(value),
-        Target::NeuralRenderingDetail => larp_gpu::dlss::nr::ask_detail(value),
-        Target::NeuralRenderingLocalTone => larp_gpu::dlss::nr::ask_local_tone(value),
-        Target::NeuralRenderingSkinDetail => larp_gpu::dlss::nr::ask_skin_detail(value),
-        Target::NeuralRenderingAutoMask => {
-            larp_gpu::dlss::nr::ask_auto_mask(value.map(|v| v != 0.0))
+        Target::NeuralRenderingTuning { key, .. } => {
+            use larp_gpu::dlss::nr;
+            match key {
+                "nr_model_input" => nr::ask_stage(value),
+                _ if update_nr_experiment(key, value.unwrap_or_default() as u32) => {}
+                _ => nr::ask_tuning(key, value),
+            }
         }
-        Target::NeuralRenderingPreset => larp_gpu::dlss::nr::ask_preset(value.map(|v| v as u32)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         // Read once, with the first sampler and with the device.
@@ -510,6 +559,9 @@ fn ours(def: &Setting, value: Option<f64>) {
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
+        Target::HdrMap { .. } => larp_gpu::tonemap::ask(def.key, value),
+        Target::HdrGrade { .. } => larp_gpu::hdr::ask_grade(def.key, value),
+        Target::HdrAdvanced | Target::HdrControls => {} // No live change to the shader set.
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::ColorFilter => larp_gpu::color_filter::ask(value),
@@ -528,14 +580,16 @@ fn ours(def: &Setting, value: Option<f64>) {
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(def: &Setting) -> String {
-    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white") {
+    if matches!(def.key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness" | "hdr_paper_white")
+        || matches!(def.target, Target::HdrGrade { .. })
+    {
         if !larp_gpu::hdr::hdr_active() {
             return "No effect while HDR10 is inactive.".into();
         }
         if def.key == "hdr_peak_brightness"
             && let Some([_, peak, _]) = larp_gpu::hdr::display_info()
         {
-            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+            return format!("Detected display peak: {peak:.0} nits.");
         }
     }
     match def.target {
@@ -549,20 +603,20 @@ fn ours_status(def: &Setting) -> String {
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
-        Target::NeuralRendering
-        | Target::NeuralRenderingScale
-        | Target::NeuralRenderingPasses
-        | Target::NeuralRenderingStyle
-        | Target::NeuralRenderingStrength
-        | Target::NeuralRenderingDetail
-        | Target::NeuralRenderingLocalTone
-        | Target::NeuralRenderingSkinDetail
-        | Target::NeuralRenderingAutoMask
-        | Target::NeuralRenderingPreset => larp_gpu::dlss::nr::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingTuning { .. } => {
+            let status = larp_gpu::dlss::nr::status();
+            if status.is_empty() {
+                "Neural Rendering is off. Enable it to see the effect.".into()
+            } else {
+                status
+            }
+        }
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
-        Target::Hdr | Target::HdrPaperWhite => larp_gpu::hdr::status(),
+        Target::Hdr | Target::HdrPaperWhite | Target::HdrGrade { .. } => larp_gpu::hdr::status(),
+        Target::HdrMap { .. } => larp_gpu::tonemap::status(),
+        Target::HdrAdvanced | Target::HdrControls => String::new(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
         Target::PerfAlerts => larp_gpu::overlay::advisor::status(),
@@ -625,22 +679,39 @@ fn save(path: &Path, previous: Option<&str>, text: &str) -> std::io::Result<()> 
 }
 
 /// A launcher edit or a temporary sharing violation at startup can make the
-/// in-memory file stale. Apply only the F10 choice to the latest readable text.
-fn save_choice(
+/// in-memory file stale. Apply only the F10 choices to the latest readable text.
+fn save_choices(
     path: &Path,
     file: &mut file::File,
-    def: &Setting,
-    value: &str,
+    choices: &[(&Setting, &str)],
 ) -> std::io::Result<()> {
     let previous = read_settings(path)?;
     let mut pending = match &previous {
         Some(text) => file::File::parse(text),
         None => file::File::parse(&file.text()),
     };
-    pending.set(def.key, value, def.page);
+    for &(def, value) in choices {
+        pending.set(def.key, value, def.page);
+    }
     save(path, previous.as_deref(), &pending.text())?;
     *file = pending;
     Ok(())
+}
+
+fn advanced_hdr_requested(opts: &[Opt]) -> bool {
+    let on = |target| opts.iter().any(|o| o.def.target == target && o.written() == Some(1.0));
+    on(Target::Hdr) && on(Target::HdrAdvanced)
+}
+
+/// Resolve the shader set before opening replacements in gameplay and
+/// offline preparation. Do not write the file or initialize live controls.
+pub fn prepare_advanced_hdr(path: &Path) {
+    let text = read_settings(path).unwrap_or_else(|e| {
+        tracing::warn!(error = ?e.kind(), "settings: could not read Advanced HDR, using stock shaders");
+        None
+    });
+    let file = file::File::parse(text.as_deref().unwrap_or_default());
+    larp_gpu::tonemap::set_advanced(advanced_hdr_requested(&options(path, &file)));
 }
 
 /// Offline preparation needs the options that change shaders or pipelines as
@@ -653,7 +724,9 @@ pub fn prepare_options(path: &Path) {
         None
     });
     let file = file::File::parse(text.as_deref().unwrap_or_default());
-    for o in options(path, &file) {
+    let opts = options(path, &file);
+    larp_gpu::tonemap::set_advanced(advanced_hdr_requested(&opts));
+    for o in opts {
         if matches!(o.def.target, Target::ScreenEffect(_) | Target::AnisotropicFiltering) {
             ours(o.def, o.written());
         }
@@ -732,6 +805,10 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         );
     }
     for e in file.entries() {
+        // Keep retired keys in old profiles for rollback, but ignore their values.
+        if matches!(e.key, "nr_detail_stability" | "nr_detail_strength") {
+            continue;
+        }
         let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
@@ -749,7 +826,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
                     path.display(),
                     e.line,
                     e.key,
-                    o.def.env.unwrap_or_default()
+                    override_name(o.def).unwrap_or_default()
                 );
             }
             continue;
@@ -783,7 +860,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, override_name(o.def).unwrap_or_default()))
         })
         .collect();
     println!(
@@ -807,7 +884,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     );
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
-            Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
+            Some((_, v)) => format!("{} from {}", o.number(*v), override_name(o.def).unwrap_or_default()),
             None => "the title's own, its saved setting".to_owned(),
         };
         println!("resolution     the title's output size this run: {given}");
@@ -816,6 +893,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         path,
         file,
         opts,
+        advanced_hdr: larp_gpu::tonemap::loaded_for_session(),
         menu: menu::Menu::default(),
         manager: None,
         live: false,
@@ -1001,14 +1079,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
-            | Target::NeuralRenderingPasses
-            | Target::NeuralRenderingStyle
-            | Target::NeuralRenderingStrength
-            | Target::NeuralRenderingDetail
-            | Target::NeuralRenderingLocalTone
-            | Target::NeuralRenderingSkinDetail
-            | Target::NeuralRenderingAutoMask
-            | Target::NeuralRenderingPreset
+            | Target::NeuralRenderingTuning { .. }
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1021,6 +1092,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrAdvanced
+            | Target::HdrControls
+            | Target::HdrMap { .. }
+            | Target::HdrGrade { .. }
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1061,14 +1136,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
-            | Target::NeuralRenderingPasses
-            | Target::NeuralRenderingStyle
-            | Target::NeuralRenderingStrength
-            | Target::NeuralRenderingDetail
-            | Target::NeuralRenderingLocalTone
-            | Target::NeuralRenderingSkinDetail
-            | Target::NeuralRenderingAutoMask
-            | Target::NeuralRenderingPreset
+            | Target::NeuralRenderingTuning { .. }
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -1081,6 +1149,10 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrAdvanced
+            | Target::HdrControls
+            | Target::HdrMap { .. }
+            | Target::HdrGrade { .. }
             | Target::DrawScale
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -1961,6 +2033,28 @@ mod tests {
     }
 
     #[test]
+    fn advanced_hdr_requires_an_explicit_opt_in_and_honors_the_hdr_override() {
+        for (text, from_file, hdr_forced_on) in [
+            ("hdr = on", false, false),
+            ("hdr = on\nhdr_advanced = default", false, false),
+            ("hdr = on\nhdr_advanced = invalid", false, false),
+            ("hdr = on\nhdr_advanced = on\nhdr_advanced = off", false, false),
+            ("hdr = off\nhdr_advanced = on", false, true),
+            ("hdr = on\nhdr_advanced = on", true, true),
+        ] {
+            let file = file::File::parse(&format!("[picture]\n{text}\n"));
+            let mut opts = options(Path::new("settings.ini"), &file);
+            let hdr = opts.iter().position(|o| o.def.target == Target::Hdr).unwrap();
+            opts[hdr].env = None;
+            assert_eq!(advanced_hdr_requested(&opts), from_file, "{text}");
+            opts[hdr].env = Some(("on".into(), 1.0));
+            assert_eq!(advanced_hdr_requested(&opts), hdr_forced_on, "{text}");
+            opts[hdr].env = Some(("off".into(), 0.0));
+            assert!(!advanced_hdr_requested(&opts), "{text}");
+        }
+    }
+
+    #[test]
     fn offline_screen_effects_use_the_runtime_file_and_override_precedence() {
         let file = file::File::parse(
             "[picture]\nvignette = on\nvignette = OFF\nvignette = typo\nheat_haze = off\nheat_haze = default\n",
@@ -2280,7 +2374,7 @@ mod tests {
     fn hdr_paper_white_setting_reaches_the_hud_at_once() {
         let def = SETTINGS.iter().find(|d| d.target == Target::HdrPaperWhite).unwrap();
         assert!(file::default_text().contains("hdr_paper_white = default\n"));
-        assert_eq!(parse(def, "190"), None);
+        assert_eq!(parse(def, "190"), Some(Some(110)));
         if std::env::var_os("LARP_HDR_PAPER_WHITE").is_some() || std::env::var_os("DARNER_HDR_PAPER_WHITE").is_some() {
             return;
         }
@@ -2446,7 +2540,7 @@ mod tests {
         let mut parsed = file::File::parse("");
         for bytes in [b"\xff\xfeh\0d\0r\0".as_slice(), b"h\0d\0r\0", b"; \xe9"] {
             fs::write(&path, bytes).unwrap();
-            assert!(save_choice(&path, &mut parsed, def, "85").is_err());
+            assert!(save_choices(&path, &mut parsed, &[(def, "85")]).is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
         }
 
@@ -2456,11 +2550,11 @@ mod tests {
         {
             use std::os::windows::fs::OpenOptionsExt;
             let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-            assert!(save_choice(&path, &mut parsed, def, "85").is_err());
+            assert!(save_choices(&path, &mut parsed, &[(def, "85")]).is_err());
             drop(lock);
             assert_eq!(fs::read_to_string(&path).unwrap(), actual);
         }
-        save_choice(&path, &mut parsed, def, "85").unwrap();
+        save_choices(&path, &mut parsed, &[(def, "85")]).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
         assert!(save(&path, Some(actual), "stale").is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), actual.replace("80", "85"));
@@ -2482,6 +2576,7 @@ mod tests {
             path: path.clone(),
             file: file::File::parse(contents),
             opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            advanced_hdr: false,
             menu: menu::Menu::default(),
             manager: None,
             live: false,
@@ -2530,12 +2625,66 @@ mod tests {
         let def = SETTINGS.iter().find(|setting| setting.target == Target::NeuralRenderingScale).unwrap();
         assert_eq!(def.key, "neural_rendering_scale");
         assert_eq!(def.target.layer_default(), Some("100%"));
-        assert_eq!(def.choices[0].text, "100%", "left at default, the model works at full size");
-        for (text, scale) in [("100%", 1.0), ("75%", 0.75), ("50%", 0.5), ("25%", 0.25)] {
-            let pick = parse(def, text).unwrap().expect("one of the choices");
+        assert_eq!(parse(def, "default"), Some(None));
+        assert_eq!(file::values(def), "default, 25% to 100% in 1% steps");
+        for percent in 25..=100 {
+            let scale = f64::from(percent) / 100.0;
+            let pick = parse(def, &format!("{percent}%")).unwrap().unwrap();
             assert_eq!(def.choices[pick].value, scale);
+            assert_eq!(parse(def, &scale.to_string()), Some(Some(pick)));
         }
-        assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
-        assert_eq!(parse(def, "0.25"), Some(Some(3)));
+        assert_eq!(parse(def, "0.67"), parse(def, "67%"));
+        for text in ["24%", "101%", "0.675", "0.24", "1.01", "NaN"] {
+            assert_eq!(parse(def, text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn neural_rendering_ini_supports_names_and_numbers_for_four_passes() {
+        let text = file::default_text();
+        let picture = text.split_once("[picture]").unwrap().1.split_once("[untested]").unwrap().0;
+        for def in SETTINGS.iter().filter(|s| matches!(s.target, Target::NeuralRenderingTuning { .. })) {
+            assert!(picture.contains(&format!("\n{} = default\n", def.key)));
+            assert_eq!(parse(def, "default"), Some(None));
+            for (i, choice) in def.choices.iter().enumerate() {
+                assert_eq!(parse(def, choice.text), Some(Some(i)), "{}", def.key);
+                assert_eq!(parse(def, &choice.value.to_string()), Some(Some(i)), "{}", def.key);
+            }
+        }
+        let value = |key: &str, text: &str| {
+            let def = SETTINGS.iter().find(|s| s.key == key).expect(key);
+            parse(def, text).flatten().map(|i| def.choices[i].value)
+        };
+        assert_eq!(value("neural_rendering_passes", "2"), Some(2.0));
+        assert_eq!(value("neural_rendering_passes", "3"), Some(3.0));
+        assert_eq!(value("neural_rendering_passes", "4"), Some(4.0));
+        for count in 1..=4 {
+            assert_eq!(value("neural_rendering_passes", &format!("{count}x")), Some(count as f64));
+        }
+        assert_eq!(value("neural_rendering_passes", "5x"), None);
+        assert_eq!(value("neural_rendering_passes", "2xx"), None);
+        assert_eq!(value("neural_rendering_passes", "5"), None);
+        assert_eq!(value("nr_link_passes", "on"), Some(1.0));
+        assert_eq!(value("nr_model_input", "scene"), Some(0.0));
+        assert_eq!(value("nr_model_input", "graded"), Some(1.0));
+        assert_eq!(value("nr_model_input", "final"), Some(2.0));
+        assert_eq!(value("nr_model_input", "after_rr"), None);
+        assert_eq!(value("nr_input_mapping", "game"), None);
+        for prefix in ["nr", "nr2", "nr3", "nr4"] {
+            let read = |suffix: &str, text: &str| value(&format!("{prefix}_{suffix}"), text);
+            assert_eq!(read("style", "natural"), Some(1.0));
+            assert_eq!(read("style", "cinematic"), Some(2.0));
+            assert_eq!(read("skin", "auto"), Some(-1.0));
+            assert_eq!(read("skin", "1.1"), None);
+            for key in ["intensity", "local_tone", "structure"] {
+                for v in ["0", "0.3", "0.65", "0.8", "1"] {
+                    assert_eq!(read(key, v), Some(v.parse::<f64>().unwrap()));
+                }
+                assert_eq!(read(key, "2"), Some(if key == "intensity" { 1.0 } else { 2.0 }));
+                for v in ["NaN", "-0.1", "0.655", "2.1"] {
+                    assert_eq!(read(key, v), None);
+                }
+            }
+        }
     }
 }

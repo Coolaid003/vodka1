@@ -573,6 +573,8 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// Native HDR root constants, only on matching replacement pixel stages.
+    pub(crate) hdr_param: Option<(u32, u8)>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     /// Promoted static table CBVs: (table root parameter, table entry index, ours).
@@ -1657,6 +1659,7 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                hdr_param: None,
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
@@ -1677,6 +1680,27 @@ impl HostPipeline {
                 lean: stage_lean,
                 plan: translated.plan(),
             };
+            if visibility == D3D12_SHADER_VISIBILITY_PIXEL
+                && let Some(role) = crate::tonemap::role(&shader.hash)
+            {
+                if translated.replaced {
+                    stage.hdr_param = Some((params.len() as u32, role));
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            Constants: D3D12_ROOT_CONSTANTS {
+                                ShaderRegister: 13,
+                                RegisterSpace: 50,
+                                Num32BitValues: crate::tonemap::DWORDS,
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                } else {
+                    // A retry with stock DXIL is harmless until actually used.
+                    stage.hdr_param = Some((0, 0));
+                }
+            }
             let dwords = t.user_data_dwords();
             if dwords > 0 {
                 stage.user_data = Some((params.len() as u32, dwords));
@@ -2950,6 +2974,7 @@ pub(super) mod tests {
         Stage {
             shader,
             user_data: Some((0, 8)),
+            hdr_param: None,
             root_cbvs: vec![(1, 1)],
             promoted_cbvs: vec![(2, 0, 2)],
             root_srvs: vec![

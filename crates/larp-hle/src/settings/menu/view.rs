@@ -15,6 +15,10 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
         let frame_gen = larp_gpu::dlssfg::live();
         dirty |= frame_gen != s.menu.frame_gen;
         s.menu.frame_gen = frame_gen;
+        // A model can activate or fall back after the setting has been saved.
+        if Tab::ALL[s.menu.page] == Tab::Dlss && larp_gpu::dlss::nr::asked() {
+            dirty = true;
+        }
         s.menu.sampled = Some(now);
     }
     if !dirty && generation == s.menu.limiter_seen {
@@ -30,7 +34,17 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
 
 fn visible(s: &State, item: Item) -> bool {
     let Item::Option(key) = item else { return true };
-    option(s, key).is_some() && catalog::relevant(key, &|k| {
+    let Some(opt) = option(s, key) else { return false };
+    if !s.advanced_hdr && matches!(opt.def.target,
+        OptionTarget::HdrMap { .. } | OptionTarget::HdrGrade { .. } | OptionTarget::HdrControls)
+    {
+        return false;
+    }
+    // Advanced HDR owns scene brightness and peak. HUD calibration stays in both modes.
+    if s.advanced_hdr && matches!(key, "hdr_peak_brightness" | "hdr_brightness" | "hdr_black_level") {
+        return false;
+    }
+    catalog::relevant(key, &|k| {
         option(s, k).and_then(|opt| effective(s, opt)).unwrap_or_default()
     })
 }
@@ -118,6 +132,19 @@ fn shown_value(s: &State, opt: &Opt, number: Option<f64>) -> String {
     if framegen::is_auto(s, opt) { framegen::auto_label(&s.menu.frame_gen) } else { value(opt, number) }
 }
 
+fn row_words(s: &State, key: &str) -> catalog::Words {
+    if key == "hdr_peak_brightness" {
+        return catalog::Words { label: "Peak brightness", ..catalog::words(key) };
+    }
+    if change::linked_lut(s, key) {
+        return catalog::Words {
+            label: "Game LUT",
+            about: "Adjust tone and color together. Custom means the two values differ. Moving this slider sets both. Use Intermediate or Advanced to edit them separately.",
+        };
+    }
+    catalog::words(key)
+}
+
 fn setting(s: &State, item: Item) -> Setting {
     let pending = s.menu.shown_index(item);
     match item {
@@ -125,6 +152,7 @@ fn setting(s: &State, item: Item) -> Setting {
             let opt = option(s, key).unwrap();
             let def = opt.def;
             let current = effective(s, opt);
+            let mixed = change::mixed_lut(s, key);
             let control = if matches!(def.target, OptionTarget::OutputSize { .. }) {
                 let (w, h) = output();
                 Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
@@ -138,7 +166,7 @@ fn setting(s: &State, item: Item) -> Setting {
                     Kind::Fixed => Control::Fixed(value(opt, current)),
                     Kind::Switch => Control::Switch(current.is_some_and(|v| v != 0.0)),
                     Kind::Slider => Control::Slider {
-                        value: value(opt, current),
+                        value: if mixed { "Custom".into() } else { value(opt, current) },
                         fraction: index as f32 / count.saturating_sub(1).max(1) as f32,
                     },
                     Kind::Stepper => Control::Stepper { value: shown_value(s, opt, current), index, count },
@@ -154,10 +182,10 @@ fn setting(s: &State, item: Item) -> Setting {
             } else {
                 None
             };
-            let changed = opt.env.is_none() && saved.is_some_and(|i| {
+            let changed = mixed || opt.env.is_none() && saved.is_some_and(|i| {
                 default_value(s, opt).is_none_or(|v| (def.choices[i].value - v).abs() >= 1e-4)
             });
-            Setting { label: catalog::words(key).label.into(), control, tag, changed }
+            Setting { label: row_words(s, key).label.into(), control, tag, changed }
         }
         Item::Control(id) => {
             if let Some((_, value)) = controls::fixed(id) {
@@ -198,11 +226,11 @@ fn info(s: &State, item: Item) -> Info {
     let (title, about, applies, default, reset) = match item {
         Item::Option(key) => {
             let opt = option(s, key).unwrap();
-            let words = catalog::words(key);
+            let words = row_words(s, key);
             if opt.def.at_launch() {
                 return Info { title: words.label.into(), about: words.about.into(), ..Info::default() };
             }
-            if opt.env.is_some() && let Some(var) = opt.def.env {
+            if opt.env.is_some() && let Some(var) = crate::settings::override_name(opt.def) {
                 let facts = framegen::facts(s, key);
                 return Info { notice: report.notice, facts, ..fixed_info(words.label, words.about, var) };
             }
@@ -217,8 +245,19 @@ fn info(s: &State, item: Item) -> Info {
             } else {
                 value(opt, default_value(s, opt))
             };
-            let reset = s.menu.shown_index(item).or(opt.wanted).is_some();
-            (words.label, words.about.to_owned(), report.applies.unwrap_or(applies), default, reset)
+            let reset = s.menu.shown_index(item).or(opt.wanted).is_some()
+                || change::linked_lut(s, key) && option(s, "hdr_lut_color").is_some_and(|o| o.wanted.is_some());
+            let mut about = words.about.to_owned();
+            if Tab::ALL[s.menu.page] == Tab::Dlss {
+                // The footer may still be showing a save result when the GPU
+                // reports the actual pass count.
+                let status = crate::settings::ours_status(opt.def);
+                if !status.is_empty() {
+                    about.push(' ');
+                    about.push_str(&status);
+                }
+            }
+            (words.label, about, report.applies.unwrap_or(applies), default, reset)
         }
         Item::Control(id) => {
             let (label, about) = controls::words(id);
@@ -242,6 +281,7 @@ fn status(s: &State, item: Item) -> Option<Status> {
     let text = match item {
         Item::Control(_) if s.menu.rebind.is_some() => "Press a key or Mouse1 to Mouse5.".into(),
         Item::Control(_) => controls::active().err()?.to_owned(),
+        Item::Option(_) if Tab::ALL[s.menu.page] == Tab::Dlss => return None,
         Item::Option(key) => {
             let opt = option(s, key)?;
             if s.manager.is_none() && opt.def.target.in_block() && !opt.def.at_launch() {
@@ -252,6 +292,14 @@ fn status(s: &State, item: Item) -> Option<Status> {
             }
             if framegen::report(s, key).blocked && s.menu.frame_gen.running.is_none() {
                 return Some(Status { text: "Frame generation is not running.".into(), problem: true });
+            }
+            if opt.def.target == OptionTarget::HdrAdvanced && !s.advanced_hdr
+                && crate::settings::advanced_hdr_requested(&s.opts)
+            {
+                return Some(Status {
+                    text: "Advanced HDR shaders were not loaded. Check the launcher log.".into(),
+                    problem: true,
+                });
             }
             if waits_for_start(s, opt, opt.wanted) {
                 let running = opt.running.map(|i| opt.def.choices[i].value).or_else(|| default_value(s, opt));

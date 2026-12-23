@@ -52,35 +52,14 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
-    /// DLSS 5 neural rendering on the finished picture
+    /// DLSS 5 neural rendering
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
     /// The size its model works at, each side as a part of the picture's
-    /// (`larp_gpu::dlss::nr::ask_scale`): 1, 0.75, 0.5 or 0.25.
+    /// (`larp_gpu::dlss::nr::ask_scale`): 0.25 to 1 in 0.01 steps.
     NeuralRenderingScale,
-    /// Number of stacked DLSS 5 passes per frame (`larp_gpu::dlss::nr::ask_passes`):
-    /// 1 (default), 2 or 3.
-    NeuralRenderingPasses,
-    /// DLSS 5 style (`larp_gpu::dlss::nr::ask_style`): 0 standard, 1 natural
-    /// (default), 2 cinematic.
-    NeuralRenderingStyle,
-    /// DLSS 5 linear-light blend strength (`larp_gpu::dlss::nr::ask_strength`):
-    /// 0.2 to 1.0.
-    NeuralRenderingStrength,
-    /// DLSS 5 local structure / micro-contrast (`larp_gpu::dlss::nr::ask_detail`):
-    /// 0.0 to 1.0.
-    NeuralRenderingDetail,
-    /// DLSS 5 local tone strength (`larp_gpu::dlss::nr::ask_local_tone`):
-    /// 0.0 (default) to 1.0.
-    NeuralRenderingLocalTone,
-    /// DLSS 5 skin detail strength (`larp_gpu::dlss::nr::ask_skin_detail`):
-    /// -1.0 (auto) or 0.0 to 1.0.
-    NeuralRenderingSkinDetail,
-    /// DLSS 5 automatic character/foreground mask (`larp_gpu::dlss::nr::ask_auto_mask`):
-    /// 1 on (default), 0 off.
-    NeuralRenderingAutoMask,
-    /// DLSS 5 model preset (`larp_gpu::dlss::nr::ask_preset`): 0 auto, 1 A, 2 B.
-    NeuralRenderingPreset,
+    /// Shared and per-pass controls forwarded by INI key to `dlss::nr`.
+    NeuralRenderingTuning { key: &'static str, default: &'static str },
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
@@ -118,6 +97,14 @@ pub enum Target {
     /// Nits the title's interface planes and the layer's overlays are
     /// shown at on an HDR10 output (`larp_gpu::hdr::ask_paper_white`).
     HdrPaperWhite,
+    /// Choose the HDR shader pack before preparing or loading pipelines.
+    HdrAdvanced,
+    /// Visibility only. Hidden controls retain their values and effects.
+    HdrControls,
+    /// Live scene tone mapping before output grading.
+    HdrMap { default: &'static str },
+    /// Live HDR output adjustments, independent of the game's calibration and DLSS.
+    HdrGrade { default: &'static str },
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
     DrawScale,
@@ -163,14 +150,7 @@ impl Target {
             Target::RayReconstruction => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
-            Target::NeuralRenderingPasses => Some("1x"),
-            Target::NeuralRenderingStyle => Some("natural"),
-            Target::NeuralRenderingStrength => Some("100%"),
-            Target::NeuralRenderingDetail => Some("100%"),
-            Target::NeuralRenderingLocalTone => Some("0%"),
-            Target::NeuralRenderingSkinDetail => Some("auto"),
-            Target::NeuralRenderingAutoMask => Some("on"),
-            Target::NeuralRenderingPreset => Some("auto"),
+            Target::NeuralRenderingTuning { default, .. } => Some(default),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
@@ -186,8 +166,10 @@ impl Target {
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
-            Target::Hdr => Some("off"),
+            Target::Hdr | Target::HdrAdvanced => Some("off"),
             Target::HdrPaperWhite => Some("150"),
+            Target::HdrControls => Some("simple"),
+            Target::HdrGrade { default } | Target::HdrMap { default } => Some(default),
             Target::RainFix => Some("launcher"),
             Target::PanelKey => Some("f9"),
             Target::PerfAlerts => Some("auto"),
@@ -217,14 +199,7 @@ impl Target {
             | Target::RayReconstruction
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
-            | Target::NeuralRenderingPasses
-            | Target::NeuralRenderingStyle
-            | Target::NeuralRenderingStrength
-            | Target::NeuralRenderingDetail
-            | Target::NeuralRenderingLocalTone
-            | Target::NeuralRenderingSkinDetail
-            | Target::NeuralRenderingAutoMask
-            | Target::NeuralRenderingPreset
+            | Target::NeuralRenderingTuning { .. }
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -237,6 +212,10 @@ impl Target {
             | Target::DisplayMode
             | Target::Hdr
             | Target::HdrPaperWhite
+            | Target::HdrAdvanced
+            | Target::HdrControls
+            | Target::HdrMap { .. }
+            | Target::HdrGrade { .. }
             | Target::CrowdDensity
             | Target::TrafficDensity
             | Target::ColorFilter
@@ -442,7 +421,13 @@ impl Setting {
     /// Shared by settings.ini readers in the launcher and runtime. Aliases
     /// resolve only to declared choices, never an arbitrary virtual key.
     pub fn choice_index(&self, value: &str) -> Option<usize> {
-        let value = if self.target == Target::PanelKey {
+        // Stock 0.9 profiles use 1x/2x/3x. F10 writes bare pass counts.
+        let value = if self.key == "neural_rendering_passes" {
+            match value.as_bytes() {
+                [b'1'..=b'4', b'x' | b'X'] => &value[..1],
+                _ => value,
+            }
+        } else if self.target == Target::PanelKey {
             match value.to_ascii_lowercase().as_str() {
                 "none" | "disabled" => "off",
                 "ins" => "insert",
@@ -456,7 +441,21 @@ impl Setting {
             value
         };
         self.choices.iter().position(|c| c.text.eq_ignore_ascii_case(value)).or_else(|| {
-            let number = value.parse::<f64>().ok()?;
+            let mut number = value.parse::<f64>().ok()?;
+            // Earlier F10 profiles stored shadows and highlights in stops.
+            // New writes always include the percent sign.
+            let legacy_limit = match self.key {
+                "hdr_grade_shadows" => 1.0,
+                "hdr_grade_highlights" => 0.5,
+                _ => -1.0,
+            };
+            if number.abs() <= legacy_limit {
+                number = (number.exp2() * 100.0).round();
+            } else if matches!(self.target, Target::NeuralRenderingTuning { .. })
+                && self.key.ends_with("_intensity") && (1.0..=2.0).contains(&number)
+            {
+                number = 1.0;
+            }
             self.choices.iter().position(|c| (c.value - number).abs() < 1e-4)
         })
     }
@@ -497,6 +496,9 @@ const fn c(text: &'static str, value: f64) -> Choice {
 
 // Keep the INI text and the slider's numeric steps identical.
 macro_rules! numbers {
+    (auto; $($n:literal),+ $(,)?) => {
+        &[c("auto", 0.0), $(c(stringify!($n), $n as f64)),+]
+    };
     ($($angle:literal),+ $(,)?) => {
         &[$(c(stringify!($angle), $angle as f64)),+]
     };
@@ -584,17 +586,63 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
-/// Nits for the title's HDR peak brightness.
-const HDR_PEAKS: &[Choice] = numbers![
-    400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,
-    2500, 3000, 4000,
+// Numeric choices keep a static label for INI files and the launcher.
+// Build the labels at compile time instead of listing thousands of nits.
+const NIT_TEXT: [[u8; 4]; 4001] = {
+    let mut text = [[b'0'; 4]; 4001];
+    let mut i = 0;
+    while i < text.len() {
+        let mut n = i;
+        let mut j = 4;
+        while n > 0 {
+            j -= 1;
+            text[i][j] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+        i += 1;
+    }
+    text
+};
+
+const fn nits<const N: usize>(first: usize, auto: bool) -> [Choice; N] {
+    let mut choices = [c("auto", 0.); N];
+    let mut i = auto as usize;
+    while i < N {
+        let n = first + i - auto as usize;
+        let digits = NIT_TEXT[n].split_at(3 - n.ilog10() as usize).1;
+        let Ok(text) = std::str::from_utf8(digits) else { panic!("invalid nit label") };
+        choices[i] = c(text, n as f64);
+        i += 1;
+    }
+    choices
+}
+
+// The title and scene mapper share the peak choices. Only the mapper accepts Auto.
+const HDR_MAPPER_PEAKS: &[Choice] = &nits::<3602>(400, true);
+const HDR_PEAKS: &[Choice] = HDR_MAPPER_PEAKS.split_at(1).1;
+const HDR_PAPER_WHITES: &[Choice] = &nits::<421>(80, false);
+
+macro_rules! percentages {
+    ($($percent:literal),+ $(,)?) => {
+        &[$(c(concat!(stringify!($percent), "%"), $percent as f64 / 100.0)),+]
+    };
+}
+
+const NR_SCALES: &[Choice] = percentages![
+    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+    65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84,
+    85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100,
 ];
-/// The title's 0 to 100 HDR sliders, in steps of 5.
-const HDR_LEVELS: &[Choice] = numbers![
-    0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100,
+// Integer steps for HDR calibration and grading.
+const ZERO_TO_100: &[Choice] = numbers![
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+    48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+    71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93,
+    94, 95, 96, 97, 98, 99, 100,
 ];
-/// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
-const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
+const NR_SCALE_HELP: &str = "Sets model resolution for all passes from 25% to 100% in 1% steps. Lower values reduce GPU work and fine detail.";
 
 const COLOR_FILTER_REDUCTION: &[Choice] = &[
     c("0%", 0.0),
@@ -620,7 +668,10 @@ const fn untested(
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
 }
 
-/// Every option: those of the file and the menu in their order there, and
+#[path = "settings/f10.rs"]
+mod f10;
+
+/// Shared launcher and runtime options, including
 /// the one given at the launch alone. Left out of the
 /// title's graphics, advanced graphics and video parts: what the layer's
 /// presentation decides on this host (adapter and output, the other
@@ -628,7 +679,7 @@ const fn untested(
 /// HDR fields, whether HDR is on (the layer's `hdr` decides), the defaults
 /// the title's own menu starts from, and the filmic switch (no effect on
 /// the picture was measured).
-pub const SETTINGS: &[Setting] = &[
+pub const LAUNCHER_SETTINGS: &[Setting] = &[
     Setting {
         key: "resolution",
         page: Page::Picture,
@@ -724,7 +775,7 @@ pub const SETTINGS: &[Setting] = &[
         // 0.34 and 1.1 nits at 0, 50 and 100, the 0.1th percentile to
         // 0.59, 0.75 and 1.37; the brighter pixels stayed.
         target: field(0x488, Kind::U32),
-        choices: HDR_LEVELS,
+        choices: ZERO_TO_100,
         when: When::Now,
         env: None,
     },
@@ -737,7 +788,7 @@ pub const SETTINGS: &[Setting] = &[
         // nits at 0, 50 and 100; the brightest pixel stayed under the
         // peak brightness (about 1020 nits at 100 with a 1000 peak).
         target: field(0x474, Kind::U32),
-        choices: HDR_LEVELS,
+        choices: ZERO_TO_100,
         when: When::Now,
         env: None,
     },
@@ -857,89 +908,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "neural_rendering_scale",
         page: Page::Picture,
         label: "Neural Rendering resolution",
-        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
+        about: NR_SCALE_HELP,
         target: Target::NeuralRenderingScale,
-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_passes",
-        page: Page::Picture,
-        label: "Neural Rendering passes",
-        about: "Extra passes cost GPU time and VRAM. Cards with 8 GB or low available memory run at 1x even when you choose 2x or 3x.",
-        target: Target::NeuralRenderingPasses,
-        choices: &[c("1x", 1.0), c("2x", 2.0), c("3x", 3.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_style",
-        page: Page::Picture,
-        label: "Neural Rendering style",
-        about: "Natural keeps the game's exposure and colours. Standard and cinematic add stronger contrast and shadow darkening.",
-        target: Target::NeuralRenderingStyle,
-        choices: &[c("natural", 1.0), c("standard", 0.0), c("cinematic", 2.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_strength",
-        page: Page::Picture,
-        label: "Neural Rendering strength",
-        about: "Blends the neural picture with the game's own picture in linear light. Lower values keep more of the original lighting.",
-        target: Target::NeuralRenderingStrength,
-        choices: &[c("100%", 1.0), c("80%", 0.8), c("60%", 0.6), c("40%", 0.4), c("20%", 0.2)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_detail",
-        page: Page::Picture,
-        label: "Neural Rendering detail",
-        about: "Fine surface detail and micro-contrast added by DLSS 5. Lower values reduce sharpening without lowering resolution.",
-        target: Target::NeuralRenderingDetail,
-        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25), c("0%", 0.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_local_tone",
-        page: Page::Picture,
-        label: "Neural Rendering local tone",
-        about: "Local contrast and tone mapping strength applied by DLSS 5 (default 0%). Updates live without recreating the model.",
-        target: Target::NeuralRenderingLocalTone,
-        choices: &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_skin_detail",
-        page: Page::Picture,
-        label: "Neural Rendering skin detail",
-        about: "Detail strength on character skin: Auto follows the model default, or set 0% to 100% live without recreating the model.",
-        target: Target::NeuralRenderingSkinDetail,
-        choices: &[c("auto", -1.0), c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)],
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_auto_mask",
-        page: Page::Picture,
-        label: "Neural Rendering auto mask",
-        about: "Lets DLSS 5 automatically mask characters and foreground elements (default on). Updates live.",
-        target: Target::NeuralRenderingAutoMask,
-        choices: SWITCH,
-        when: When::Now,
-        env: None,
-    },
-    Setting {
-        key: "neural_rendering_preset",
-        page: Page::Picture,
-        label: "Neural Rendering preset",
-        about: "Model variant: Auto lets the driver choose, A is the main model, and B is the lighter, faster model.",
-        target: Target::NeuralRenderingPreset,
-        choices: &[c("auto", 0.0), c("A", 1.0), c("B", 2.0)],
+        choices: NR_SCALES,
         when: When::Now,
         env: None,
     },
@@ -1413,6 +1384,16 @@ pub const SETTINGS: &[Setting] = &[
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
 
+/// The runtime accepts both sets in one table. The F10 catalog controls
+/// the row order independently of settings.ini and the launcher.
+pub const SETTINGS: &[Setting] = &{
+    let mut all = [LAUNCHER_SETTINGS[0]; LAUNCHER_SETTINGS.len() + f10::SETTINGS.len()];
+    let (shared, extra) = all.split_at_mut(LAUNCHER_SETTINGS.len());
+    shared.copy_from_slice(LAUNCHER_SETTINGS);
+    extra.copy_from_slice(f10::SETTINGS);
+    all
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,26 +1514,10 @@ mod tests {
         let def = SETTINGS.iter().find(|s| s.key == "neural_rendering_scale").unwrap();
         assert_eq!(def.target, Target::NeuralRenderingScale);
         assert_eq!(def.target.layer_default(), Some("100%"));
-        assert_eq!(def.choices, &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)]);
-    }
-
-    #[test]
-    fn neural_rendering_controls_are_live_picture_settings_with_no_environment_lock() {
-        for (key, default) in [
-            ("neural_rendering_passes", "1x"),
-            ("neural_rendering_style", "natural"),
-            ("neural_rendering_strength", "100%"),
-            ("neural_rendering_detail", "100%"),
-            ("neural_rendering_local_tone", "0%"),
-            ("neural_rendering_skin_detail", "auto"),
-            ("neural_rendering_auto_mask", "on"),
-            ("neural_rendering_preset", "auto"),
-        ] {
-            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
-            assert_eq!((def.page, def.when, def.env), (Page::Picture, When::Now, None), "{key}");
-            assert_eq!(def.target.layer_default(), Some(default), "{key}");
-            assert!(def.choices.iter().any(|c| c.text == default), "{key}");
-            assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only(), "{key}");
+        assert_eq!(def.choices.len(), 76);
+        for (choice, percent) in def.choices.iter().zip(25..=100) {
+            assert_eq!(choice.text, format!("{percent}%"));
+            assert_eq!(choice.value, f64::from(percent) / 100.0);
         }
     }
 
@@ -1652,6 +1617,82 @@ mod tests {
     }
 
     #[test]
+    fn hdr_mapper_defaults_and_steps_match_the_live_scene_parameters() {
+        let setting = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        for (key, default, number) in [
+            ("hdr_mapper", "native", 1.0), ("hdr_scene_nits", "203", 203.0),
+            ("hdr_lut_tone", "100%", 100.0), ("hdr_lut_color", "100%", 100.0),
+            ("hdr_mapper_peak", "auto", 0.0),
+            ("hdr_mapper_flare", "0%", 0.0),
+        ] {
+            let def = setting(key);
+            assert_eq!(def.target, Target::HdrMap { default });
+            assert_eq!(def.target.layer_default(), Some(default));
+            assert!(!def.target.in_block() && def.env.is_none());
+            assert_eq!(def.when, When::Now);
+            assert_eq!(def.page, Page::Picture);
+            assert!(def.choices.contains(&c(default, number)), "{key}");
+        }
+        assert!(setting("hdr_mapper").choices.iter().map(|c| c.value).eq([1., 8., 10., 9., 11.]));
+        assert_eq!(setting("hdr_lut_tone").choices, setting("hdr_lut_color").choices);
+        assert_eq!(setting("hdr_scene_nits").choices, HDR_PAPER_WHITES);
+        assert_eq!(&setting("hdr_mapper_peak").choices[1..], HDR_PEAKS);
+        for key in ["hdr_lut_tone", "hdr_lut_color", "hdr_mapper_flare"] {
+            assert!(setting(key).choices.iter().map(|c| c.value).eq((0..=100).map(f64::from)));
+        }
+    }
+
+    #[test]
+    fn old_stops_and_pass_intensities_load_on_the_new_grid() {
+        for (key, text, new) in [
+            ("hdr_grade_shadows", "0.0", "100%"),
+            ("hdr_grade_shadows", "-0.3", "81%"),
+            ("hdr_grade_shadows", "1", "200%"),
+            ("hdr_grade_highlights", "0.30", "123%"),
+            ("hdr_grade_highlights", "-0.50", "71%"),
+            ("nr_intensity", "2.0", "1.00"),
+            ("nr4_intensity", "1.2", "1.00"),
+        ] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(def.choices[def.choice_index(text).unwrap()].text, new);
+        }
+    }
+
+    #[test]
+    fn hdr_grade_choices_match_the_lab_ranges_and_neutral_defaults() {
+        let setting = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect(key);
+        let mode = setting("hdr_grade");
+        assert_eq!(mode.choices, SWITCH);
+        assert_eq!(mode.target.layer_default(), Some("off"));
+        for (key, default, first, step, count) in [
+            ("hdr_grade_shadows", 100.0, 50.0, 1.0, 151),
+            ("hdr_grade_contrast", 100.0, 60.0, 1.0, 81),
+            ("hdr_grade_black", 0.0, 0.0, 0.01, 11),
+            ("hdr_grade_saturation", 100.0, 0.0, 1.0, 201),
+            ("hdr_grade_gamut", 0.0, 0.0, 1.0, 101),
+            ("hdr_grade_highlights", 100.0, 71.0, 1.0, 71),
+            ("hdr_grade_exposure", 1.0, 0.50, 0.01, 151),
+            ("hdr_grade_global_contrast", 50.0, 0.0, 1.0, 101),
+            ("hdr_grade_highlight_contrast", 50.0, 0.0, 1.0, 101),
+            ("hdr_grade_highlight_saturation", 50.0, 0.0, 1.0, 101),
+            ("hdr_grade_blowout", 0.0, 0.0, 1.0, 101),
+            ("hdr_grade_flare", 0.0, 0.0, 1.0, 101),
+            ("hdr_grade_strength", 100.0, 0.0, 1.0, 101),
+        ] {
+            let def = setting(key);
+            assert_eq!(def.when, When::Now);
+            assert_eq!(def.page, Page::Picture);
+            assert!(matches!(def.target, Target::HdrGrade { .. }));
+            assert!(def.choices.contains(&c(def.target.layer_default().unwrap(), default)), "{key}");
+            assert_eq!(def.choices.len(), count, "{key}");
+            for (i, choice) in def.choices.iter().enumerate() {
+                assert_eq!(choice.text.trim_end_matches('%').parse::<f64>().unwrap(), choice.value);
+                assert!((choice.value - (first + i as f64 * step)).abs() < 1e-6, "{key} step {i}");
+            }
+        }
+    }
+
+    #[test]
     fn hdr_picture_settings_are_live_and_fit_the_menu() {
         for (key, offset, first, last) in [
             ("hdr_peak_brightness", Some(0x484), 400.0, 4000.0),
@@ -1672,7 +1713,18 @@ mod tests {
             }
             assert_eq!(def.choices.first().map(|c| c.value), Some(first), "{key}");
             assert_eq!(def.choices.last().map(|c| c.value), Some(last), "{key}");
-            assert!(def.choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
+            assert_eq!(def.choices.len(), (last - first) as usize + 1);
+            for (i, choice) in def.choices.iter().enumerate() {
+                assert_eq!(choice.value, first + i as f64);
+                assert_eq!(choice.text, choice.value.to_string());
+            }
+            match key {
+                "hdr_brightness" | "hdr_black_level" => {
+                    assert!(def.choices.iter().map(|c| c.value).eq((0..=100).map(f64::from)));
+                }
+                "hdr_peak_brightness" => assert!(def.choices.contains(&c("1020", 1020.0))),
+                _ => {}
+            }
             assert!(def.label.len() < 32 && lines(def.about, 74) <= 2, "{key}: {}", def.about);
         }
         let hdr = SETTINGS.iter().position(|s| s.key == "hdr").unwrap();

@@ -126,9 +126,14 @@ test('the pool split, override rounding and render scales use integer MiB', () =
   assert.equal(cost({ cardBudget: 10240, keptMipsMb: 416 }, {}), 6141)
   assert.equal(cost({ cardBudget: 10240, streamBudget: 3972 }, {}), 6148)
   assert.equal(cost({}, { upscaler: 'off', scaling_mode: '1/1' }), 6450)
-  for (const [scale, delta] of [['100%', 420], ['75%', 350], ['50%', 300], ['25%', 270]]) {
+  for (const [scale, delta] of [['100%', 420], ['80%', 362], ['75%', 350], ['50%', 300], ['25%', 270]]) {
     assert.equal(cost({}, { neural_rendering: 'on', neural_rendering_scale: scale }), 6150 + delta)
   }
+  const stacked = count => cost({}, { neural_rendering: 'on', neural_rendering_passes: count })
+  assert.equal(stacked('2x'), stacked('2'))
+  assert.equal(stacked('3x'), stacked('3'))
+  assert.equal(stacked('4x'), stacked('4'))
+  assert.ok(stacked('4') > stacked('3'))
   for (const upscaler of ['dlss', 'fsr', 'xess']) {
     assert.equal(cost({}, { upscaler, upscaler_mode: 'ultra performance' }), 5970)
     assert.equal(cost({}, { upscaler, upscaler_mode: 'native' }), upscaler === 'dlss' ? 6450 : 6150)
@@ -429,8 +434,10 @@ test('only a matching run narrows the range and reports pressure', () => {
   assert.match(bar(), /Last run: 6\.0 GB peak of 6\.7 GB \(no memory slowdowns\)/)
   delete app.vramObserved.neuralRenderingPasses
   assert.match(bar(), /Last run/)
-  app.values.neural_rendering_passes = '2x'
-  assert.doesNotMatch(bar(), /Last run/)
+  for (const count of ['2x', '2', '3', '4']) {
+    app.values.neural_rendering_passes = count
+    assert.doesNotMatch(bar(), /Last run/)
+  }
   delete app.values.neural_rendering_passes
   app.vramObserved.overTargetSamples++
   assert.match(bar(), /memory pressure seen/)

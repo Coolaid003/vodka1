@@ -2338,6 +2338,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // Only the conversion reads the transparency texture. SR retains
         // the original reactive input even if RR creation or evaluation fails.
         drop(restore_glass);
+        let mut answered_by_rr = false;
         if let Some(guides) = guides {
             let request = FeatureRequest { packed: Some(guides.packed), ..request };
             let (feature, made) = ensure_feature(ngx, ctx, &ctx.rr_feature, raw, render, request);
@@ -2402,6 +2403,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
+                    answered_by_rr = true;
                 }
             } else {
                 if made || guides.converted {
@@ -2496,12 +2498,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     "DLSS: first frame evaluated"
                 );
             }
-            if let Some((src, strength, mode)) = sharpen_src {
-                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
-            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
-            crate::dlssfg::dispatched(
+            crate::dlssfg::dispatched_with_nr(
                 list,
                 title_list,
                 &crate::dlssfg::Dispatched {
@@ -2518,7 +2517,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
                 },
+                |epoch, inputs| {
+                    // SAFETY: the retained UAV just written by RR or its SR fallback.
+                    let src = unsafe { ID3D12Resource::from_raw_borrowed(&dlss_out) }?;
+                    // FFX_HDR describes the upscaler buffer, not the display.
+                    // Nonlinear inputs must go through the Present fallback.
+                    if !hdr { return None; }
+                    nr::inline(list, state, src, upscale, crate::hdr::hdr_active(), answered_by_rr, epoch, inputs)
+                },
             );
+            if let Some((src, strength, mode)) = sharpen_src {
+                crate::sharpen::record_from(list, state, &src, out, hdr, strength, mode);
+            }
         }
     });
     if !ran {

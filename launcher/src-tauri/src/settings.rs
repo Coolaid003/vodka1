@@ -10,7 +10,9 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, SETTINGS};
+// F10-only choices remain in the player's INI when applying a launcher
+// profile. Expose only the options the launcher can display and edit.
+pub use title::{Page, LAUNCHER_SETTINGS as SETTINGS};
 
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
@@ -148,8 +150,22 @@ pub fn path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("7952987A").join("settings.ini")
 }
 
+// Include the F10 pass count only when returning live values for the VRAM
+// advisor. Launcher profiles must not capture, reset or replay this tuning.
+pub(crate) fn with_pass_count(mut values: Values, text: &str) -> Values {
+    let key = "neural_rendering_passes";
+    if let Some((_, count)) = text.trim_start_matches('\u{feff}').lines()
+        .rev().filter_map(entry).find(|(name, _)| *name == key)
+        && matches!(count, "2" | "3" | "4" | "2x" | "3x" | "4x")
+    {
+        values.insert(key.into(), count.into());
+    }
+    values
+}
+
 pub fn load(data_dir: &Path) -> Result<Values> {
-    Ok(parse(&read_optional(&path(data_dir))?))
+    let text = read_optional(&path(data_dir))?;
+    Ok(with_pass_count(parse(&text), &text))
 }
 
 pub(crate) use crate::budget::vram::VramObserved;
@@ -387,7 +403,7 @@ fn save_with(
             std::thread::sleep,
         )?;
     }
-    Ok(parse(&after))
+    Ok(with_pass_count(parse(&after), &after))
 }
 
 #[cfg(test)]
@@ -537,7 +553,8 @@ mod tests {
     fn neural_tuning_choices_round_trip_without_changing_other_preferences() {
         let defs = definitions();
         let controls: Vec<_> = defs.iter().filter(|d| d.key.starts_with("neural_rendering_")).collect();
-        assert_eq!(controls.len(), 9);
+        assert_eq!(controls.len(), 1);
+        assert_eq!(controls[0].key, "neural_rendering_scale");
         let existing = "[picture]\nframe_rate = 120\n; keep\n";
         for def in controls {
             assert!(!def.advanced && !def.launch_only);
@@ -551,6 +568,22 @@ mod tests {
             }
             assert!(rewrite(existing, &edit("invalid")).is_err());
         }
+    }
+
+    #[test]
+    fn launcher_profiles_keep_f10_only_tuning_and_restore_neural_scale() {
+        let f10 = "hdr_advanced = on\nhdr_lut_tone = 47%\nhdr_lut_color = 73%\nnr_style = natural\nneural_rendering_passes = 4\n";
+        let text = format!("[picture]\n{f10}neural_rendering_scale = 67%\n");
+        let profile = parse(&text);
+        assert_eq!(profile, Values::from([("neural_rendering_scale".into(), "67%".into())]));
+        let reset = apply_profile(&text, &Values::new()).unwrap();
+        assert!(reset.contains(f10));
+        assert_eq!(with_pass_count(parse(&reset), &reset)["neural_rendering_passes"], "4");
+        assert_eq!(parse("hdr_paper_white = 201\nhdr_peak_brightness = 1019")["hdr_peak_brightness"], "1019");
+        assert!(parse(&reset).is_empty());
+        let restored = apply_profile(&reset, &profile).unwrap();
+        assert!(restored.contains(f10));
+        assert_eq!(parse(&restored), profile);
     }
 
     #[test]

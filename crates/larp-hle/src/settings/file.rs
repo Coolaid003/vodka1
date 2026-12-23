@@ -115,6 +115,22 @@ impl File {
 
 /// The values an option takes, for its comment and for a warning.
 pub(super) fn values(setting: &Setting) -> String {
+    if setting.key == "hdr_mapper_peak" {
+        return "default, auto, 400 to 4000 in 1 nit steps".into();
+    }
+    if matches!(setting.target, larp_game::settings::Target::NeuralRenderingTuning { .. })
+        && setting.choices.len() >= 101 && !setting.choices[0].text.ends_with('%')
+    {
+        let low = if setting.choices[0].text == "auto" { "auto, " } else { "" };
+        return format!("default, {low}0.00 to {} in 0.01 steps", setting.choices.last().unwrap().text);
+    }
+    if matches!(setting.key, "neural_rendering_scale" | "hdr_grade_shadows" | "hdr_grade_highlights"
+        | "hdr_grade_saturation" | "hdr_grade_contrast" | "hdr_grade_gamut"
+        | "nr_highlight_compression" | "nr_shadow_lift" | "nr_black_protection"
+        | "hdr_lut_tone" | "hdr_lut_color" | "hdr_mapper_flare") {
+        return format!("default, {} to {} in 1% steps",
+            setting.choices[0].text, setting.choices[setting.choices.len() - 1].text);
+    }
     let numbers: Vec<Option<i64>> = setting
         .choices
         .iter()

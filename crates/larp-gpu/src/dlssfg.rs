@@ -601,6 +601,7 @@ struct Inputs {
     // An NR activation and its dispatch. Zero means NR was inactive.
     serial: u64,
     nr_epoch: u64,
+    nr_inline: Option<crate::dlss::nr::Inline>,
 }
 
 /// A slot with no references outside the pool is safe to write again.
@@ -804,6 +805,15 @@ fn guide_transitions(
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    dispatched_with_nr(list, title_list, d, |_, _| None)
+}
+
+// The route travels with the exact guide copies through pending/submitted,
+// not a global last-frame flag. Abandoned recordings publish nothing.
+pub(crate) fn dispatched_with_nr(
+    list: &HostList, title_list: This, d: &Dispatched,
+    record: impl FnOnce(u64, &NrInputs) -> Option<crate::dlss::nr::Inline>,
+) {
     let Some(epoch) = capture_epoch() else { return };
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_copy(d.depth), crate::resource::host_copy(d.vectors)) else {
@@ -858,10 +868,9 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     // COPIED resets at each diagnostics report and cannot identify a frame.
-    static SERIAL: AtomicU64 = AtomicU64::new(0);
     let nr_epoch = crate::dlss::nr::epoch();
-    let serial = if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 };
-    let inputs = Inputs {
+    let serial = if nr_epoch == 0 { 0 } else { NR_SERIAL.fetch_add(1, Relaxed) + 1 };
+    let mut inputs = Inputs {
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
@@ -877,7 +886,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         consumed: crate::framewarp::snapshot_consumed(),
         serial,
         nr_epoch,
+        nr_inline: None,
     };
+    if nr_epoch != 0 && crate::dlss::nr::after_requested() {
+        inputs.nr_inline = record(nr_epoch, &inputs.nr_inputs());
+    }
     let warp = crate::framewarp::active().then(|| {
         let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
         (view, inputs.consumed)
@@ -893,7 +906,13 @@ pub(crate) fn missed_upscale(title_list: Option<This>) {
     }
 }
 
+static NR_SERIAL: AtomicU64 = AtomicU64::new(0);
+
 fn missed_upscale_for(epoch: u64, title_list: Option<This>) {
+    // Inline processing happens before pending_input can carry a reset.
+    if crate::dlss::nr::epoch() != 0 {
+        NR_SERIAL.fetch_add(1, Relaxed);
+    }
     let warp = crate::framewarp::active().then(|| (None, crate::framewarp::snapshot_consumed()));
     pending_input(epoch, title_list, None, warp);
 }
@@ -982,6 +1001,9 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     submit_pending(&mut pending, lists, |mut inputs| {
+        if let Some(stamp) = inputs.as_ref().and_then(|i| i.nr_inline.as_ref()) {
+            stamp.submitted();
+        }
         let mut submitted = held(&SUBMITTED);
         // A dispatch no present took: its reset still counts.
         carry_reset(submitted.as_mut(), &mut inputs, |i| &mut i.reset);
@@ -1014,7 +1036,9 @@ pub(crate) struct XefgInputs {
 
 /// What neural rendering ([`crate::dlss::nr`]) reads of the frame the title
 /// presents next.
+#[derive(Clone)]
 pub(crate) struct NrInputs {
+    pub(crate) inline: Option<crate::dlss::nr::Inline>,
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
     /// The part of the depth texture the frame uses.
@@ -1028,7 +1052,7 @@ pub(crate) struct NrInputs {
     pub(crate) serial: u64,
     /// The share of the copies: kept until the list that names them has
     /// run, or the pool writes them again.
-    pub(crate) hold: Box<dyn std::any::Any + Send>,
+    pub(crate) hold: Arc<dyn std::any::Any + Send + Sync>,
 }
 
 /// The inputs of the last frame submitted, for neural rendering, which
@@ -1045,18 +1069,25 @@ pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
         if i.nr_epoch != epoch {
             return None;
         }
-        Some(NrInputs {
-            depth: i.copies.depth.clone(),
-            vectors: i.copies.vectors.clone(),
-            render: i.render,
-            vectors_size: i.vectors_size,
-            vectors_scale: i.vectors_scale,
-            reset: i.reset,
-            depth_inverted: i.depth_inverted,
-            serial: i.serial,
-            hold: Box::new(i.copies.clone()),
-        })
+        Some(i.nr_inputs())
     })
+}
+
+impl Inputs {
+    fn nr_inputs(&self) -> NrInputs {
+        NrInputs {
+            inline: self.nr_inline.clone(),
+            depth: self.copies.depth.clone(),
+            vectors: self.copies.vectors.clone(),
+            render: self.render,
+            vectors_size: self.vectors_size,
+            vectors_scale: self.vectors_scale,
+            reset: self.reset,
+            depth_inverted: self.depth_inverted,
+            serial: self.serial,
+            hold: self.copies.clone(),
+        }
+    }
 }
 
 // Preserve both the input and an explicit miss for a later consumer.

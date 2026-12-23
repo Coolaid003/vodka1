@@ -363,10 +363,13 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), true)
   }
   assert.equal(titleSwitchOff.neural_rendering, 'off')
-  assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%', '25%'])
+  assert.ok(percentageKeys.has('neural_rendering_scale'))
+  assert.equal(segmentedTitleControls.neural_rendering_scale, undefined)
   const app = launcher(rtx, { neural_rendering: 'on' })
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
+  app.saveTitleSetting('neural_rendering_scale', '67%')
+  assert.deepEqual(app.batch, { neural_rendering_scale: '67%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
 })
 
@@ -542,23 +545,7 @@ test('a failed close flush keeps the window open, skips finish_close, and lets a
   assert.equal(app.calls.at(-1), 'finish_close')
 })
 
-test('Neural Rendering live tuning controls expose passes, style, strength, detail and preset options', () => {
-  const rtx = { ...nvidia, gpu: 'NVIDIA GeForce RTX 5070 Ti' }
-  const dim = (gpu, saved = {}) => {
-    const app = launcher(gpu, saved)
-    app.config = { launch: {} }
-    app.boot = { platform: { runnerChoices: [] } }
-    app.friendlyDescriptions = { neural_rendering: 'Experimental DLSS 5' }
-    return key => app.getFieldDimState(key).disabled
-  }
-  assert.deepEqual(segmentedTitleControls.neural_rendering_passes.map(o => o.value), ['default', '2x', '3x'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_style.map(o => o.value), ['default', 'standard', 'cinematic'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_strength.map(o => o.value), ['default', '80%', '60%', '40%', '20%'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_detail.map(o => o.value), ['default', '75%', '50%', '25%', '0%'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_local_tone.map(o => o.value), ['default', '25%', '50%', '75%', '100%'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_skin_detail.map(o => o.value), ['default', '0%', '25%', '50%', '75%', '100%'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_auto_mask.map(o => o.value), ['default', 'off'])
-  assert.deepEqual(segmentedTitleControls.neural_rendering_preset.map(o => o.value), ['default', 'A', 'B'])
+test('F10 tuning controls are not duplicated by stale launcher options', () => {
   for (const child of [
     'neural_rendering_passes',
     'neural_rendering_style',
@@ -569,9 +556,7 @@ test('Neural Rendering live tuning controls expose passes, style, strength, deta
     'neural_rendering_auto_mask',
     'neural_rendering_preset',
   ]) {
-    assert.equal(dim(amd, { upscaler: 'fsr', neural_rendering: 'on' })(child), true, child)
-    assert.equal(dim(rtx, { upscaler: 'dlss' })(child), true, child)
-    assert.equal(dim(rtx, { upscaler: 'dlss', neural_rendering: 'on' })(child), false, child)
-    assert.equal(dim(rtx, { upscaler: 'off', neural_rendering: 'on' })(child), true, child)
+    assert.equal(segmentedTitleControls[child], undefined, child)
+    assert.equal(friendlyDescriptions[child], undefined, child)
   }
 })

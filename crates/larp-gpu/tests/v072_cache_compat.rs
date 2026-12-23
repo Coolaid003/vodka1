@@ -169,14 +169,32 @@ fn pipeline_keys() {
     // because HostPipeline::new intentionally routes only the two NVIDIA
     // sun-tile compute shaders to lean=true without altering fn build or any
     // other pipeline's root signature or blob key.
+    // Pin the expanded builder in full, including the conditional b13
+    // space50 block. Also retain the original signature guard for the
+    // stock path, which must be identical without this extension.
+    let build = section(HOST, "fn build(", "let make = |desc:").replace("\r\n", "\n");
+    let inputs = |builder| [
+        section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
+        section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
+        builder,
+        section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
+    ];
+    pin(
+        "native HDR root signature and blob inputs",
+        inputs(build.as_str()),
+        "e1ea2209b47ad1d24c4a9d0c65bf13fb4b8377ddc128d527b0abb9bf871d11e1",
+    );
+    let extension = section(
+        &build,
+        "            if visibility == D3D12_SHADER_VISIBILITY_PIXEL\n                && let Some(role) = crate::tonemap::role",
+        "            let dwords = t.user_data_dwords();",
+    );
+    let stock = build
+        .replacen("                hdr_param: None,\n", "", 1)
+        .replacen(extension, "", 1);
     pin(
         "root signature and blob inputs",
-        [
-            section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
-            section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
-            section(HOST, "fn build(", "let make = |desc:"),
-            section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
-        ],
+        inputs(stock.as_str()),
         "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
     );
     // Include the conversion both to and from sampler words, as well as

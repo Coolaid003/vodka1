@@ -2,7 +2,7 @@
 //! as the file, independent of the display order and the currently visible rows.
 
 use super::*;
-use crate::settings::{Pick, QUEUED, draw_scale_value, ours, save_choice, scaled_default};
+use crate::settings::{Pick, QUEUED, draw_scale_value, ours, save_choices, scaled_default};
 use larp_game::settings::{Setting, Target, When};
 use larp_overlay::settings::Control;
 
@@ -52,21 +52,80 @@ pub(super) fn effective(s: &State, opt: &Opt) -> Option<f64> {
     }
 }
 
+// In Simple the tone row edits both underlying settings. There is no
+// third INI key, so merely switching levels cannot change the image.
+pub(super) fn linked_lut(s: &State, key: &str) -> bool {
+    key == "hdr_lut_tone"
+        && option(s, "hdr_controls").and_then(|o| effective(s, o)) == Some(0.)
+}
+
+pub(super) fn mixed_lut(s: &State, key: &str) -> bool {
+    linked_lut(s, key)
+        && s.menu.shown_index(Item::Option("hdr_lut_tone")).is_none()
+        && option(s, "hdr_lut_tone").and_then(|o| effective(s, o))
+            != option(s, "hdr_lut_color").and_then(|o| effective(s, o))
+}
+
+fn apply_lut(tone: f64, color: f64) {
+    if larp_gpu::tonemap::loaded_for_session() {
+        larp_gpu::tonemap::ask_lut(tone, color);
+    }
+}
+
+fn save_lut(s: &mut State, to: Pick) {
+    let Some(tone) = s.opts.iter().position(|o| o.def.key == "hdr_lut_tone") else { return };
+    let Some(color) = s.opts.iter().position(|o| o.def.key == "hdr_lut_color") else { return };
+    let a = s.opts[tone].def;
+    let b = s.opts[color].def;
+    debug_assert_eq!(a.choices, b.choices);
+    let text = to.map_or("default", |i| a.choices[i].text);
+    if let Err(e) = save_choices(&s.path, &mut s.file, &[(a, text), (b, text)]) {
+        // Revert both channels, including a split value predating Simple.
+        apply_lut(s.opts[tone].written().unwrap_or(100.), s.opts[color].written().unwrap_or(100.));
+        s.menu.report(Err("Could not save settings.ini. Check file access and try again.".into()), "");
+        tracing::warn!(path = %s.path.display(), %e, "settings: LUT blend not saved");
+        return;
+    }
+    for i in [tone, color] {
+        s.opts[i].wanted = to;
+        s.opts[i].running = to;
+    }
+    let blend = to.map_or(100., |i| a.choices[i].value);
+    apply_lut(blend, blend);
+    s.menu.report(Ok(()), &format!("Game LUT: {blend}%"));
+}
+
 pub(super) struct Steps {
-    pub order: Vec<usize>,
+    pub order: std::borrow::Cow<'static, [usize]>,
     pub at: Option<usize>,
 }
 
 impl Steps {
     pub fn option(s: &State, opt: &Opt) -> Self {
         let def = opt.def;
+        // The nit ranges are already sorted, with an optional leading Auto.
+        // Avoid allocating and sorting up to 3602 indices on every slider move.
+        if matches!(def.key, "hdr_peak_brightness" | "hdr_mapper_peak" | "hdr_scene_nits" | "hdr_paper_white") {
+            static INDICES: std::sync::LazyLock<Vec<usize>> =
+                std::sync::LazyLock::new(|| (0..3602).collect());
+            let at = effective(s, opt).map(|v| {
+                let index = def.choices.partition_point(|c| c.value < v);
+                index.min(def.choices.len() - 1)
+            });
+            return Self { order: (&INDICES[..def.choices.len()]).into(), at };
+        }
         let mut order = catalog::order(def);
         order.retain(|&i| !hidden(def, i));
-        let at = effective(s, opt).and_then(|v| order.iter().enumerate()
+        let mut current = effective(s, opt);
+        if mixed_lut(s, def.key) {
+            let color = option(s, "hdr_lut_color").and_then(|o| effective(s, o));
+            current = current.zip(color).map(|(tone, color)| ((tone + color) * 0.5).round());
+        }
+        let at = current.and_then(|v| order.iter().enumerate()
             .min_by(|&(_, &a), &(_, &b)| {
                 (def.choices[a].value - v).abs().total_cmp(&(def.choices[b].value - v).abs())
             }).map(|(i, _)| i));
-        Self { order, at }
+        Self { order: order.into(), at }
     }
 
     fn next(&self, action: Action, switch: bool) -> Option<usize> {
@@ -82,7 +141,8 @@ impl Steps {
 }
 
 fn previews(def: &Setting) -> bool {
-    matches!(def.target, Target::FirstPersonFov | Target::PanelScale | Target::PanelKey | Target::ColorFilter)
+    matches!(def.target, Target::FirstPersonFov | Target::PanelScale | Target::PanelKey | Target::ColorFilter
+        | Target::NeuralRenderingScale | Target::HdrGrade { .. } | Target::HdrMap { .. })
 }
 
 pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> bool {
@@ -102,7 +162,19 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
             if opt.env.is_some() || kind == catalog::Kind::Fixed {
                 return false;
             }
-            (Steps::option(s, opt), kind == catalog::Kind::Switch)
+            // Until the title publishes its calibration, "Game" has no
+            // numeric starting point. Don't let a wheel tick jump to zero.
+            if matches!(key, "hdr_peak_brightness" | "hdr_brightness" | "hdr_black_level")
+                && matches!(action, Action::Step(_)) && effective(s, opt).is_none()
+            {
+                return false;
+            }
+            let mut steps = Steps::option(s, opt);
+            if matches!(action, Action::Fraction(_)) && mixed_lut(s, key) {
+                // A click at the displayed midpoint still links unequal values.
+                steps.at = None;
+            }
+            (steps, kind == catalog::Kind::Switch)
         }
         Item::Control(Id::ResetDefaults) => {
             if action != Action::Press {
@@ -123,7 +195,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         Item::Control(id) => {
             let at = s.menu.shown_index(item).unwrap_or_else(|| controls::index(id));
             let switch = matches!(controls::control(id, Some(at), false), Control::Switch(_));
-            (Steps { order: (0..controls::count(id)).collect(), at: Some(at) }, switch)
+            (Steps { order: (0..controls::count(id)).collect::<Vec<_>>().into(), at: Some(at) }, switch)
         }
     };
     if action == Action::Reset {
@@ -135,7 +207,12 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
     if let Item::Option(key) = item && let Some(o) = option(s, key)
         && previews(o.def)
     {
-        ours(o.def, Some(o.def.choices[index].value));
+        let value = o.def.choices[index].value;
+        if linked_lut(s, key) {
+            apply_lut(value, value);
+        } else {
+            ours(o.def, Some(value));
+        }
     }
     s.menu.pending = Some(Pending { item, index, due: now + PAUSE });
     s.menu.status = None;
@@ -155,6 +232,7 @@ fn commit(s: &mut State, item: Item, index: Pick) {
             let result = index.map_or_else(|| controls::reset(id), |i| controls::apply(id, i));
             s.menu.report(result, &format!("{} saved.", controls::words(id).0));
         }
+        Item::Option(key) if linked_lut(s, key) => save_lut(s, index),
         Item::Option(key) => {
             let Some(o) = s.opts.iter().position(|o| o.def.key == key) else { return };
             change(s, o, index);
@@ -184,7 +262,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
     let text = to.map_or("default", |i| def.choices[i].text);
-    if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
+    if let Err(e) = save_choices(&s.path, &mut s.file, &[(def, text)]) {
         // Roll back any live preview to the last saved choice.
         if previews(def) {
             ours(def, opt.written());

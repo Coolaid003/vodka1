@@ -1791,7 +1791,8 @@ impl Shader {
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let unpromoted = crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
+                let unpromoted = crate::tonemap::role(&self.hash).is_some()
+                    || crate::shader_cache::replacement_abi(&self.container, &self.hash, Some(self.stage));
                 let mut done = translate(&self.container, false, unpromoted, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
@@ -2178,8 +2179,14 @@ fn replace(
     host: &mut larp_shader::emit::HostShader,
     without: bool,
 ) -> Result<bool, String> {
-    let stripped = !without && crate::shader_cache::postfx_strips(container).any();
+    // Native Composite implements both strips via layer constants. Other
+    // effects and standard replacements retain the stock compatibility rule.
+    let stripped = !without && {
+        let strips = crate::shader_cache::postfx_strips(container);
+        strips.any() && (crate::tonemap::role(hash) != Some(1) || strips.dof || strips.heat_haze)
+    };
     if stripped && crate::shader_replace::has(hash, stage) {
+        if crate::tonemap::role(hash).is_some() { crate::tonemap::fail(hash); }
         tracing::info!(
             stage,
             hash,
@@ -2223,14 +2230,33 @@ fn offline_and_gameplay_share_replacement_and_fallback_rules() {
     assert!(matches!(err, Err(e) if e == "raw"));
 }
 
+/// Match gameplay even in Fast mode, which skips pipeline validation.
+/// HDR replacements use unpromoted bindings even with post effects stripped.
+pub fn warm_for_preparation(
+    container: &[u8],
+    hash: &str,
+) -> Result<larp_shader::emit::HostShader, String> {
+    if crate::tonemap::role(hash).is_some() {
+        crate::shader_cache::host_shader_unpromoted(container)
+    } else {
+        crate::shader_cache::warm_container(container)
+    }
+}
+
 /// Use the discovered container hash and the owned result from
-/// [`crate::shader_cache::warm_container`]. The raw disk entry stays reusable
+/// [`warm_for_preparation`]. The raw disk entry stays reusable
 /// when a replacement is updated, removed or rejected.
 pub fn shader_for_preparation(
     container: &[u8],
     hash: &str,
     translated: Result<larp_shader::emit::HostShader, String>,
 ) -> Result<larp_shader::emit::HostShader, String> {
+    // The standalone preparation stub has no b13/space50 root constants.
+    // Prepare the actual fallback ABI here. Only the real pipeline builder
+    // (including recorded PSO warmup) supplies the extra root parameter.
+    if crate::tonemap::role(hash).is_some() {
+        return translated;
+    }
     let (mut host, without) = match translated {
         Ok(host) => (host, false),
         Err(e) => (untranslated(container, hash, None, None).ok_or(e)?.host, true),

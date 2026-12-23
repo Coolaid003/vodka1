@@ -36,6 +36,7 @@ fn open_menu() -> State {
         path: Default::default(),
         file: file::File::parse(""),
         opts: Vec::new(),
+        advanced_hdr: false,
         menu: Menu { open: true, ..Menu::default() },
         manager: None,
         live: false,
@@ -526,106 +527,155 @@ fn neural_rendering_round_trips_launcher_and_f10_choices() {
 
     let mut s = open_menu();
     s.path = std::env::temp_dir().join(format!("larp-nr-menu-{}.ini", std::process::id()));
-    let launcher = "[picture]
-neural_rendering = off
-neural_rendering_scale = 75%
-neural_rendering_passes = 2x
-neural_rendering_style = standard
-neural_rendering_strength = 60%
-neural_rendering_detail = 50%
-neural_rendering_local_tone = 75%
-neural_rendering_skin_detail = 25%
-neural_rendering_auto_mask = off
-neural_rendering_preset = B
-; keep";
+    let launcher = "[picture]\nhdr = on\nnr_link_passes = off\nneural_rendering = off\nneural_rendering_scale = 75%\n; keep\n";
     std::fs::write(&s.path, launcher).unwrap();
     s.file = file::File::parse(launcher);
     s.opts = options(&s.path, &s.file);
     let find = |target| s.opts.iter().position(|o| o.def.target == target).unwrap();
     let on = find(OptionTarget::NeuralRendering);
     let scale = find(OptionTarget::NeuralRenderingScale);
-    let passes = find(OptionTarget::NeuralRenderingPasses);
-    let style = find(OptionTarget::NeuralRenderingStyle);
-    let strength = find(OptionTarget::NeuralRenderingStrength);
-    let detail = find(OptionTarget::NeuralRenderingDetail);
-    let local_tone = find(OptionTarget::NeuralRenderingLocalTone);
-    let skin_detail = find(OptionTarget::NeuralRenderingSkinDetail);
-    let auto_mask = find(OptionTarget::NeuralRenderingAutoMask);
-    let preset = find(OptionTarget::NeuralRenderingPreset);
-    let all = [
-        on,
-        scale,
-        passes,
-        style,
-        strength,
-        detail,
-        local_tone,
-        skin_detail,
-        auto_mask,
-        preset,
-    ];
-    for index in all {
+    for index in [on, scale] {
         let opt = &s.opts[index];
-        assert!(opt.def.env.is_none());
+
         assert_eq!(opt.when(false), When::Now);
         crate::settings::ours(opt.def, opt.written());
     }
     assert!(!nr::asked());
     assert_eq!(nr::scale(), 0.75);
-    assert_eq!(nr::passes(), 2);
-    assert_eq!(nr::style(), nr::STYLE_STANDARD);
-    assert_eq!(nr::strength(), 0.6);
-    assert_eq!(nr::detail(), 0.5);
-    assert_eq!(nr::local_tone(), 0.75);
-    assert_eq!(nr::skin_detail(), 0.25);
-    assert!(!nr::auto_mask());
-    assert_eq!(nr::preset(), nr::PRESET_B);
+    let check_hdr_section = |s: &mut State, enabled: bool| {
+        s.menu.page = Tab::ALL.iter().position(|&tab| tab == Tab::Hdr).unwrap();
+        let view = view::build(s);
+        assert_eq!(view.rows.iter().any(|row| matches!(row,
+            Row::Heading { title, .. } if title == "DLSS 5")), enabled);
+        assert_eq!(s.menu.items.contains(&Some(Item::Option("nr_input_mapping"))), enabled);
+    };
+    check_hdr_section(&mut s, false);
     change(&mut s, on, Some(1));
-    change(&mut s, scale, Some(2));
-    change(&mut s, passes, Some(2));
-    change(&mut s, style, Some(2));
-    change(&mut s, strength, Some(3));
-    change(&mut s, detail, Some(3));
-    change(&mut s, local_tone, Some(2));
-    change(&mut s, skin_detail, Some(4));
-    change(&mut s, auto_mask, Some(1));
-    change(&mut s, preset, Some(1));
+    check_hdr_section(&mut s, true);
+    let now = Instant::now();
+    select(&mut s, Tab::Dlss, Item::Option("neural_rendering_scale"));
+    for percent in 25..=100 {
+        assert!(act(&mut s, Action::Fraction((percent - 25) as f32 / 75.0), now));
+        assert_eq!(nr::scale(), percent as f32 / 100.0);
+    }
+    assert_eq!(s.opts[scale].written(), Some(0.75));
+    assert!(s.file.text().contains("neural_rendering_scale = 75%"));
+    assert!(act(&mut s, Action::Fraction(42.0 / 75.0), now));
+    assert!(act(&mut s, Action::Release, now));
     assert!(nr::asked());
-    assert_eq!(nr::scale(), 0.5);
-    assert_eq!(nr::passes(), 3);
-    assert_eq!(nr::style(), nr::STYLE_CINEMATIC);
-    assert_eq!(nr::strength(), 0.4);
-    assert_eq!(nr::detail(), 0.25);
-    assert_eq!(nr::local_tone(), 0.5);
-    assert_eq!(nr::skin_detail(), 0.75);
-    assert!(nr::auto_mask());
-    assert_eq!(nr::preset(), nr::PRESET_A);
+    assert_eq!(nr::scale(), 0.67);
+    // A failed save reverts the preview to the previous committed scale.
+    let path = s.path.clone();
+    s.path = path.join("settings.ini");
+    assert!(act(&mut s, Action::Step(1), now));
+    assert_eq!(nr::scale(), 0.68);
+    assert!(act(&mut s, Action::Release, now));
+    assert!(s.menu.status.as_ref().unwrap().problem);
+    assert_eq!(nr::scale(), 0.67);
+    s.path = path;
+    // All the numeric pass controls use the same slider code as the HDR tab.
+    for (key, fraction, expected) in [
+        ("nr_intensity", 0.99, "0.99"),
+        ("nr_intensity", 1.00, "1.00"),
+        ("nr_structure", 0.505, "1.01"),
+        ("nr_skin", 0.0, "Auto"),
+        ("nr_skin", 1.0 / 101.0, "0.00"),
+    ] {
+        select(&mut s, Tab::Dlss, Item::Option(key));
+        assert!(act(&mut s, Action::Fraction(fraction), now));
+        let view = view::build(&mut s);
+        let Row::Setting(row) = &view.rows[view.selected] else { panic!() };
+        let Control::Slider { value, .. } = &row.control else { panic!() };
+        assert_eq!(value, expected);
+        assert!(act(&mut s, Action::Release, now));
+    }
+    for (key, value) in [
+        ("neural_rendering_passes", "2"), ("nr_model_input", "scene"),
+        ("nr_model_input", "final"), ("nr_model_input", "graded"),
+        ("nr_input_mapping", "custom"), ("nr_precision", "high"),
+        ("nr_highlight_compression", "62%"), ("nr_shadow_lift", "25%"),
+        ("nr_black_protection", "99%"), ("nr_reconstruction", "bt2020"),
+        ("nr_local_tone", "0.81"), ("nr2_local_tone", "0.30"),
+        ("neural_rendering_passes", "4"),
+        ("nr3_style", "natural"), ("nr4_style", "cinematic"),
+        ("nr_link_passes", "on"),
+    ] {
+        let tab = if catalog::groups(Tab::Hdr).iter().any(|g| g.items.contains(&Item::Option(key))) {
+            Tab::Hdr
+        } else {
+            Tab::Dlss
+        };
+        select(&mut s, tab, Item::Option(key));
+        let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
+        assert_eq!(s.opts[i].when(false), When::Now);
+        let choice = crate::settings::parse(s.opts[i].def, value).unwrap();
+        change(&mut s, i, choice);
+        assert!(s.file.text().contains(&format!("{key} = {value}\n")));
+    }
     let saved = std::fs::read_to_string(&s.path).unwrap();
     assert!(saved.contains("; keep"));
     let reread = options(&s.path, &file::File::parse(&saved));
     assert_eq!(reread[on].written(), Some(1.0));
-    assert_eq!(reread[scale].written(), Some(0.5));
-    assert_eq!(reread[passes].written(), Some(3.0));
-    assert_eq!(reread[style].written(), Some(2.0));
-    assert_eq!(reread[strength].written(), Some(0.4));
-    assert_eq!(reread[detail].written(), Some(0.25));
-    assert_eq!(reread[local_tone].written(), Some(0.5));
-    assert_eq!(reread[skin_detail].written(), Some(0.75));
-    assert_eq!(reread[auto_mask].written(), Some(1.0));
-    assert_eq!(reread[preset].written(), Some(1.0));
-    for index in all {
-        change(&mut s, index, None);
+    assert_eq!(reread[scale].written(), Some(0.67));
+    for (actual, expected) in reread.iter().zip(&s.opts) {
+        assert_eq!(actual.written(), expected.written(), "{}", expected.def.key);
     }
+    change(&mut s, on, Some(0));
+    check_hdr_section(&mut s, false);
+    change(&mut s, on, Some(1));
+    check_hdr_section(&mut s, true);
+    assert_eq!(option(&s, "nr_shadow_lift").unwrap().written(), Some(25.0));
+    change(&mut s, on, None);
+    check_hdr_section(&mut s, false);
+    change(&mut s, scale, None);
     assert!(!nr::asked());
     assert_eq!(nr::scale(), 1.0);
-    assert_eq!(nr::passes(), 1);
-    assert_eq!(nr::style(), nr::STYLE_NATURAL);
-    assert_eq!(nr::strength(), 1.0);
-    assert_eq!(nr::detail(), 1.0);
-    assert_eq!(nr::local_tone(), 0.0);
-    assert_eq!(nr::skin_detail(), -1.0);
-    assert!(nr::auto_mask());
-    assert_eq!(nr::preset(), nr::PRESET_AUTO);
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn removed_settings_do_not_change_new_defaults_or_remaining_choices() {
+    let path = std::path::Path::new("settings.ini");
+    let file = file::File::parse(
+        "[picture]\nhdr_mapper = renodrt\nhdr_lut = clear\nhdr_lut_strength = 0%\nhdr_dither = temporal_8\n\
+         nr_hdr_normalization = reno_ratio_plus\nnr_color = preserve_hue\nnr_fixed_ev = 2\nnr_style = natural\n",
+    );
+    let mut s = open_menu();
+    s.opts = crate::settings::options(path, &file);
+    for key in ["hdr_lut", "hdr_dither", "nr_hdr_normalization", "nr_color", "nr_fixed_ev"] {
+        assert!(option(&s, key).is_none());
+    }
+    for (key, value) in [
+        ("hdr_mapper", 1.), ("hdr_lut_tone", 100.), ("hdr_lut_color", 100.),
+        ("nr_style", 1.),
+    ] {
+        assert_eq!(change::effective(&s, option(&s, key).unwrap()), Some(value));
+    }
+}
+
+#[test]
+fn neural_rendering_link_hides_only_overridden_passes_and_keeps_edits() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-nr-link-{}.ini", std::process::id()));
+    let text = "[picture]\nneural_rendering_passes = 3\nnr3_style = cinematic\nnr_link_passes = off\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    let link = Item::Option("nr_link_passes");
+    let has = |s: &State, key| s.menu.items.contains(&Some(Item::Option(key)));
+    select(&mut s, Tab::Dlss, link);
+    assert!(has(&s, "nr3_style") && !has(&s, "nr4_style"));
+    for linked in [true, false] {
+        assert!(act(&mut s, Action::Press, Instant::now()));
+        assert!(act(&mut s, Action::Release, Instant::now()));
+        select(&mut s, Tab::Dlss, link);
+        assert!(has(&s, "nr_style"));
+        assert_eq!(has(&s, "nr2_style"), !linked);
+        assert_eq!(has(&s, "nr3_style"), !linked);
+        assert_eq!(option(&s, "nr3_style").unwrap().written(), Some(2.0));
+        assert!(!has(&s, "nr4_style"));
+    }
     std::fs::remove_file(s.path).unwrap();
 }
 
@@ -697,11 +747,360 @@ fn tabs_wrap_and_remember_the_selection_and_scroll() {
 }
 
 #[test]
+fn advanced_hdr_uses_the_active_shader_set_until_next_start() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-advanced-hdr-{}.ini", std::process::id()));
+    std::fs::write(&s.path, "[picture]\nhdr = on\n").unwrap();
+    let key = "hdr_advanced";
+    let now = Instant::now();
+    let reload = |s: &mut State| {
+        s.file = file::File::parse(&std::fs::read_to_string(&s.path).unwrap());
+        s.opts = crate::settings::options(&s.path, &s.file);
+        for o in &mut s.opts {
+            o.env = None;
+        }
+        s.advanced_hdr = crate::settings::advanced_hdr_requested(&s.opts);
+        select(s, Tab::Hdr, Item::Option(key));
+    };
+    let check = |s: &mut State, active: bool, pending: bool| {
+        let v = view::build(s);
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        assert_eq!(row.label, "Advanced HDR");
+        assert_eq!(row.tag.as_ref().map(|t| t.text.as_str()), pending.then_some("Next start"));
+        assert_eq!(v.info.facts[0].1, "Next start");
+        assert!(s.menu.items.contains(&Some(Item::Option("hdr_paper_white"))));
+        for k in ["hdr_peak_brightness", "hdr_brightness", "hdr_black_level"] {
+            assert_eq!(s.menu.items.contains(&Some(Item::Option(k))), !active, "{k}");
+        }
+        for k in ["hdr_mapper", "hdr_lut_tone", "hdr_scene_nits", "hdr_mapper_peak", "hdr_controls", "hdr_grade"] {
+            assert_eq!(s.menu.items.contains(&Some(Item::Option(k))), active, "{k}");
+        }
+    };
+    reload(&mut s);
+    check(&mut s, false, false);
+    for active in [false, true] {
+        let running = option(&s, key).unwrap().running;
+        for pending in [true, false, true] {
+            assert!(act(&mut s, Action::Press, now));
+            check(&mut s, active, pending);
+            assert!(act(&mut s, Action::Release, now));
+            check(&mut s, active, pending);
+            assert_eq!(option(&s, key).unwrap().running, running);
+        }
+        reload(&mut s);
+        check(&mut s, !active, false);
+    }
+    // A missing pack must leave the switch accessible without suggesting
+    // that the configured controls are active or pending another restart.
+    std::fs::write(&s.path, "[picture]\nhdr = on\nhdr_advanced = on\n").unwrap();
+    reload(&mut s);
+    s.advanced_hdr = false;
+    s.menu.status = None;
+    check(&mut s, false, false);
+    assert!(view::build(&mut s).status.unwrap().problem);
+    assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn hdr_mapper_updates_the_scene_without_output_grading_or_a_title_reset() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.advanced_hdr = true;
+    s.path = std::env::temp_dir().join(format!("larp-hdr-map-{}.ini", std::process::id()));
+    let original = "[picture]\nhdr = on\nhdr_controls = simple\nhdr_grade = off\nhdr_paper_white = 150\n";
+    std::fs::write(&s.path, original).unwrap();
+    s.file = file::File::parse(original);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+    }
+    let mapper = Item::Option("hdr_mapper");
+    select(&mut s, Tab::Display, Item::Option("display_mode"));
+    assert!(!s.menu.items.contains(&Some(mapper)));
+    assert!(!s.menu.items.iter().flatten().any(|i| matches!(i, Item::Option(k) if k.starts_with("hdr"))));
+    select(&mut s, Tab::Hdr, mapper);
+    assert_eq!(change::effective(&s, option(&s, "hdr_mapper").unwrap()), Some(1.0));
+    let now = Instant::now();
+    for (key, delta, number, text) in [
+        ("hdr_lut_tone", -1, 99.0, "99%"),
+        ("hdr_scene_nits", -1, 202.0, "202"),
+        ("hdr_mapper_peak", 621, 1020.0, "1020"),
+        ("hdr_mapper_peak", 1, 1021.0, "1021"),
+        ("hdr_mapper", 1, 8.0, "psychov35"),
+        ("hdr_mapper", 1, 10.0, "psycho_reno"),
+        ("hdr_mapper", 1, 9.0, "agx"),
+        ("hdr_mapper", 1, 11.0, "agx_matched"),
+        ("hdr_mapper", -4, 1.0, "native"),
+    ] {
+        select(&mut s, Tab::Hdr, Item::Option(key));
+        assert_eq!(option(&s, key).unwrap().when(false), When::Now);
+        assert!(act(&mut s, Action::Step(delta), now));
+        let _ = view::build(&mut s);
+        assert!(s.menu.items.contains(&Some(Item::Option("hdr_lut_tone"))));
+        assert!(!s.menu.items.contains(&Some(Item::Option("hdr_lut_color"))));
+        assert!(act(&mut s, Action::Release, now));
+        assert_eq!(option(&s, key).unwrap().written(), Some(number));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.starts_with(original));
+        assert!(saved.contains(&format!("{key} = {text}\n")));
+        let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread.iter().find(|o| o.def.key == key).unwrap().written(), Some(number));
+        assert_eq!(option(&s, "hdr_lut_color").unwrap().written(), Some(99.));
+    }
+    assert!(act(&mut s, Action::Reset, now));
+    assert_eq!(change::effective(&s, option(&s, "hdr_mapper").unwrap()), Some(1.));
+    assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn simple_lut_preserves_split_values_until_edited_and_saves_the_pair_together() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.advanced_hdr = true;
+    s.path = std::env::temp_dir().join(format!("larp-hdr-lut-{}.ini", std::process::id()));
+    let initial = "[picture]\nhdr = on\nhdr_controls = intermediate\n; keep\n";
+    std::fs::write(&s.path, initial).unwrap();
+    s.file = file::File::parse(initial);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+    }
+    let tone = Item::Option("hdr_lut_tone");
+    let color = Item::Option("hdr_lut_color");
+    let mode = Item::Option("hdr_controls");
+    let now = Instant::now();
+    let pair = |s: &State| ["hdr_lut_tone", "hdr_lut_color"].map(|k| option(s, k).unwrap().written());
+    for (row, v) in [(tone, 0.2), (color, 0.8)] {
+        select(&mut s, Tab::Hdr, row);
+        assert!(act(&mut s, Action::Fraction(v), now));
+        assert!(act(&mut s, Action::Release, now));
+    }
+    let split = [Some(20.), Some(80.)];
+    for step in [1, -2, 1, -1] {
+        select(&mut s, Tab::Hdr, mode);
+        assert!(act(&mut s, Action::Step(step), now));
+        assert!(act(&mut s, Action::Release, now));
+        select(&mut s, Tab::Hdr, tone);
+        assert_eq!(pair(&s), split);
+        assert_eq!(s.menu.items.contains(&Some(color)), step > 0);
+        if step < 0 {
+            let v = view::build(&mut s);
+            let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+            assert_eq!(row.label, "Game LUT");
+            assert_eq!(row.control, Control::Slider { value: "Custom".into(), fraction: 0.5 });
+            assert!(row.changed && v.info.reset);
+        }
+    }
+
+    let path = s.path.clone();
+    s.path = path.join("settings.ini"); // force an I/O failure
+    assert!(act(&mut s, Action::Fraction(0.5), now));
+    assert!(!change::mixed_lut(&s, "hdr_lut_tone"));
+    assert!(act(&mut s, Action::Release, now));
+    assert!(s.menu.status.as_ref().unwrap().problem);
+    assert_eq!(pair(&s), split);
+    assert!(change::mixed_lut(&s, "hdr_lut_tone"));
+    s.path = path;
+    let saved = std::fs::read_to_string(&s.path).unwrap();
+    assert!(saved.contains("hdr_lut_tone = 20%") && saved.contains("hdr_lut_color = 80%"));
+
+    // A concurrent edit of an unrelated option must survive a joint edit.
+    std::fs::write(&s.path, format!("{saved}hdr_grade = on\n")).unwrap();
+    assert!(act(&mut s, Action::Fraction(0.5), now));
+    assert!(act(&mut s, Action::Release, now));
+    assert_eq!(pair(&s), [Some(50.); 2]);
+    let saved = std::fs::read_to_string(&s.path).unwrap();
+    assert!(saved.contains("hdr_grade = on") && saved.contains("; keep"));
+    assert!(saved.contains("hdr_lut_tone = 50%") && saved.contains("hdr_lut_color = 50%"));
+    assert!(act(&mut s, Action::Step(-50), now));
+    assert!(act(&mut s, Action::Release, now));
+    assert_eq!(pair(&s), [Some(0.); 2]);
+    assert!(act(&mut s, Action::Reset, now));
+    assert_eq!(pair(&s), [None; 2]);
+    let saved = std::fs::read_to_string(&s.path).unwrap();
+    assert!(saved.contains("hdr_lut_tone = default") && saved.contains("hdr_lut_color = default"));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn hdr_grade_round_trips_live_without_neural_rendering_or_a_title_reset() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.advanced_hdr = true;
+    s.path = std::env::temp_dir().join(format!("larp-hdr-grade-{}.ini", std::process::id()));
+    let original = "[picture]\nhdr = on\nhdr_paper_white = 203\nneural_rendering = off\nhdr_controls = advanced\n";
+    std::fs::write(&s.path, original).unwrap();
+    s.file = file::File::parse(original);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+    }
+    let mode = Item::Option("hdr_grade");
+    let highlights = Item::Option("hdr_grade_highlights");
+    select(&mut s, Tab::Display, Item::Option("display_mode"));
+    assert!(!s.menu.items.contains(&Some(mode)));
+    press(&mut s, NEXT_PAGE);
+    assert_eq!(Tab::ALL[s.menu.page], Tab::Hdr);
+    assert!(!s.menu.items.contains(&Some(Item::Option("hdr_black_level"))));
+    assert!(s.menu.items.contains(&Some(mode)));
+    assert!(!s.menu.items.contains(&Some(highlights)));
+    let now = Instant::now();
+    for (key, steps, text, number, label) in [
+        ("hdr_grade", 1, "on", 1.0, "On"),
+        ("hdr_grade_shadows", -1, "99%", 99.0, "99%"),
+        ("hdr_grade_contrast", -8, "92%", 92.0, "92%"),
+        ("hdr_grade_contrast", 1, "93%", 93.0, "93%"),
+        ("hdr_grade_black", 3, "0.03", 0.03, "0.03 nits"),
+        ("hdr_grade_saturation", -10, "90%", 90.0, "90%"),
+        ("hdr_grade_saturation", -1, "89%", 89.0, "89%"),
+        ("hdr_grade_gamut", 20, "20%", 20.0, "20%"),
+        ("hdr_grade_gamut", 1, "21%", 21.0, "21%"),
+        ("hdr_grade_highlights", 1, "101%", 101.0, "101%"),
+        ("hdr_grade_exposure", 7, "1.07", 1.07, "107%"),
+        ("hdr_grade_global_contrast", -1, "49", 49.0, "49"),
+        ("hdr_grade_highlight_contrast", 1, "51", 51.0, "51"),
+        ("hdr_grade_highlight_saturation", -2, "48", 48.0, "48"),
+        ("hdr_grade_blowout", 3, "3", 3.0, "3"),
+        ("hdr_grade_flare", 1, "1", 1.0, "1"),
+        ("hdr_grade_strength", -8, "92", 92.0, "92%"),
+    ] {
+        select(&mut s, Tab::Hdr, Item::Option(key));
+        let opt = option(&s, key).unwrap();
+        assert!(matches!(opt.def.target, OptionTarget::HdrGrade { .. }));
+        assert_eq!(opt.when(false), When::Now);
+        assert!(act(&mut s, Action::Step(steps), now));
+        let v = view::build(&mut s);
+        assert!(s.menu.items.contains(&Some(highlights)));
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        match &row.control {
+            Control::Switch(on) if key == "hdr_grade" => assert!(*on),
+            Control::Slider { value, .. } if key != "hdr_grade" => assert_eq!(value, label),
+            _ => panic!("wrong control for {key}"),
+        }
+        assert!(act(&mut s, Action::Release, now));
+        assert_eq!(option(&s, key).unwrap().written(), Some(number));
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert!(saved.starts_with(original));
+        assert!(saved.contains(&format!("{key} = {text}\n")));
+        let reread = crate::settings::options(&s.path, &file::File::parse(&saved));
+        assert_eq!(reread.iter().find(|o| o.def.key == key).unwrap().written(), Some(number));
+    }
+    let controls = Item::Option("hdr_controls");
+    select(&mut s, Tab::Hdr, controls);
+    for (delta, level, count) in [(-2, 0., 3), (1, 1., 7), (1, 2., 13)] {
+        assert!(act(&mut s, Action::Step(delta), now));
+        assert!(act(&mut s, Action::Release, now));
+        select(&mut s, Tab::Hdr, controls);
+        assert_eq!(option(&s, "hdr_controls").unwrap().written(), Some(level));
+        assert_eq!(s.menu.items.iter().flatten()
+            .filter(|item| matches!(item, Item::Option(k) if k.starts_with("hdr_grade_"))).count(), count);
+        assert_eq!(option(&s, "hdr_grade_contrast").unwrap().written(), Some(93.0));
+        assert_eq!(option(&s, "hdr_grade_gamut").unwrap().written(), Some(21.0));
+    }
+    select(&mut s, Tab::Hdr, mode);
+    assert!(act(&mut s, Action::Reset, now));
+    select(&mut s, Tab::Hdr, mode);
+    assert!(!s.menu.items.contains(&Some(highlights)));
+    assert_eq!(option(&s, "hdr_grade").unwrap().written(), None);
+    assert_eq!(option(&s, "hdr_grade_highlights").unwrap().written(), Some(101.0));
+    assert_eq!(option(&s, "hdr_grade_strength").unwrap().written(), Some(92.0));
+    assert!(!QUEUED.load(std::sync::atomic::Ordering::Acquire));
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn hdr_calibration_uses_the_same_game_defaults_and_saved_values_on_hdr_tab() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    s.live = true;
+    s.path = std::env::temp_dir().join(format!("larp-hdr-calibration-{}.ini", std::process::id()));
+    let text = "[picture]\nhdr = on\nhdr_grade = off\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+        opt.title = match opt.def.key {
+            "hdr_peak_brightness" => Some(1000.0),
+            "hdr_brightness" | "hdr_black_level" => Some(50.0),
+            _ => None,
+        };
+    }
+    let now = Instant::now();
+    for (key, initial, delta, after, number) in [
+        ("hdr_peak_brightness", "1000 nits", 1, "1001 nits", 1001.0),
+        ("hdr_brightness", "50", 1, "51", 51.0),
+        ("hdr_paper_white", "150 nits", 1, "151 nits", 151.0),
+        ("hdr_black_level", "50", -1, "49", 49.0),
+    ] {
+        let item = Item::Option(key);
+        let check = |s: &State, expected: &str| {
+            let view = s.menu.shown.as_ref().unwrap();
+            let Row::Setting(row) = &view.rows[view.selected] else { panic!() };
+            let Control::Slider { value, .. } = &row.control else { panic!() };
+            assert_eq!(value, expected, "{key}");
+        };
+        select(&mut s, Tab::Hdr, item);
+        check(&s, initial);
+        assert!(act(&mut s, Action::Step(delta), now));
+        assert!(act(&mut s, Action::Release, now));
+        select(&mut s, Tab::Hdr, item);
+        check(&s, after);
+        let saved = std::fs::read_to_string(&s.path).unwrap();
+        assert_eq!(saved.matches(&format!("{key} = ")).count(), 1);
+        let opts = crate::settings::options(&s.path, &file::File::parse(&saved));
+        let opt = opts.iter().find(|o| o.def.key == key).unwrap();
+        assert_eq!(opt.wanted.map(|i| opt.def.choices[i].value), Some(number));
+        assert!(act(&mut s, Action::Reset, now));
+        select(&mut s, Tab::Hdr, item);
+        check(&s, initial);
+    }
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
+fn hdr_slider_wheel_scrolls_without_changing_the_value() {
+    if !isolated(&[]) { return }
+    let mut s = open_menu();
+    let key = "hdr_grade_exposure";
+    let item = Item::Option(key);
+    s.advanced_hdr = true;
+    s.path = std::env::temp_dir().join(format!("larp-hdr-wheel-{}.ini", std::process::id()));
+    let text = "[picture]\nhdr = on\nhdr_grade = on\nhdr_controls = advanced\nhdr_grade_exposure = default\nhdr_grade_black = 0.03\n";
+    std::fs::write(&s.path, text).unwrap();
+    s.file = file::File::parse(text);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    for opt in &mut s.opts {
+        opt.env = None;
+    }
+    select(&mut s, Tab::Hdr, item);
+    let view = s.menu.shown.as_ref().unwrap();
+    let scroll = view.scroll;
+    let i = s.menu.items.iter().position(|&r| r == Some(item)).unwrap();
+    let track = (0..larp_overlay::settings::SIZE.height as i32)
+        .map(|y| Point::new(560.0, y as f32))
+        .find(|&p| matches!(view.target(p), Some(Target::Slider(row, _)) if row == i)).unwrap();
+    let wheel = Pointer { wheel: 1, ..Pointer::default() };
+    assert!(mouse::handle(&mut s, wheel, track, Instant::now()));
+    assert!(s.menu.positions[s.menu.page].scroll > scroll);
+    assert_eq!(option(&s, key).unwrap().written(), None);
+    assert_eq!(std::fs::read_to_string(&s.path).unwrap(), text);
+    assert!(s.menu.pending.is_none());
+    std::fs::remove_file(s.path).unwrap();
+}
+
+#[test]
 fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
     let mut s = menu_with_options();
     let hdr = Item::Option("hdr");
-    select(&mut s, Tab::Display, hdr);
+    select(&mut s, Tab::Display, Item::Option("gamma"));
+    assert!(!s.menu.items.contains(&Some(hdr)));
     assert!(s.menu.items.contains(&Some(Item::Option("gamma"))));
+    select(&mut s, Tab::Hdr, hdr);
+    assert_eq!(s.menu.items.iter().flatten().copied().collect::<Vec<_>>(), [hdr]);
     press(&mut s, CONFIRM);
     assert_eq!(s.menu.selected(), Some(hdr));
     assert_eq!(s.menu.shown_index(hdr), Some(1));

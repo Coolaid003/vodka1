@@ -53,6 +53,11 @@ try {
     }
     $archivoLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-overlay/assets/OFL.txt'))
     Set-FixtureFile 'crates/larp-overlay/assets/OFL.txt' $archivoLicense
+    Set-FixtureFile 'scripts/native-hdr/vendor/agx/README.md' 'AgX HDR reference data'
+    Set-FixtureFile 'scripts/native-hdr/vendor/hdr-larp/README.md' 'HDR-LARP shader credits'
+    Set-FixtureFile 'scripts/native-hdr/vendor/hdr-larp/THIRD_PARTY_NOTICES.txt' 'HDR-LARP notices'
+    $nrSource = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/dlss/nr/renodx.hlsli'))
+    Set-FixtureFile 'crates/larp-gpu/src/dlss/nr/renodx.hlsli' $nrSource
     $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
     Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
     $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
@@ -368,6 +373,9 @@ public class ManifestFixture {
         try {
             $notices = $reader.ReadToEnd()
             if (!$notices.StartsWith('fixture') -or !$notices.Contains($archivoLicense) -or
+                !$notices.Contains('AgX HDR reference data') -or
+                !$notices.Contains('HDR-LARP shader credits') -or !$notices.Contains('HDR-LARP notices') -or
+                !$notices.Contains('Copyright (c) 2025 Carlos Lopez Jr.') -or $notices.Contains('float nr_peak(') -or
                 !$notices.Contains('NVIDIA Image Scaling (NIS)') -or
                 !$notices.EndsWith(($nisLicense -replace '(?m)^// ?', ''))) { throw 'Missing legacy updater notices.' }
         } finally { $reader.Dispose() }

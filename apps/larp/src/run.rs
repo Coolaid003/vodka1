@@ -110,8 +110,6 @@ pub fn run(
     let shaders = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
     crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
-    // Our replacement shaders, before the title starts.
-    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
     larp_hle::modules::dstorage::use_cache(cfg.cache_subdir("dstorage")?);
     let image = larp_loader::load(&prepared, &images)?;
@@ -157,6 +155,10 @@ pub fn run(
     let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
+    // Use the same per-title opt-in as offline preparation. Select the
+    // immutable replacement set before the first pipeline is requested.
+    larp_hle::settings::prepare_advanced_hdr(&larp_hle::runtime::title().settings_file());
+    larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     larp_hle::console::set(match console {
         Console::SeriesX => larp_hle::console::Console::SeriesX,
         Console::SeriesS => larp_hle::console::Console::SeriesS,

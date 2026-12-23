@@ -450,8 +450,66 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 pub fn open() -> Result<(), String> {
     FOLDER.get_or_init(|| {
         let dir = folder()?;
-        read(&dir, bundled_dir(&dir))
+        let bundled = bundled_dir(&dir);
+        let mut base = read(&dir, bundled)?;
+        let native = dir.parent().unwrap_or(&dir).join("native-hdr");
+        if crate::tonemap::requested(bundled) {
+            // Only an explicit developer override can supersede the embedded
+            // pack. Earlier external sets use a different LUT encoding.
+            let dir = native.join("agx-v1");
+            for source in [Some(dir.as_path()), None] {
+                if let Some(path) = source {
+                    if std::env::var("VODKA_HDR_NATIVE").as_deref() != Ok("1") || !path.is_dir() {
+                        continue;
+                    }
+                } else if EMBEDDED_HDR.is_empty() {
+                    continue;
+                }
+                match add_native_hdr(&mut base, source) {
+                    Ok(()) => {
+                        crate::tonemap::loaded();
+                        tracing::info!(embedded=source.is_none(), "Native HDR: loaded Composite and PQ replacements");
+                        break;
+                    }
+                    Err(error) => tracing::warn!(%error, "Skipping incomplete native HDR pack"),
+                }
+            }
+        }
+        Ok(base)
     }).as_ref().map(|_| ()).map_err(Clone::clone)
+}
+
+fn native_register(b: &Binding) -> bool {
+    (b.kind, b.space, b.lower, b.upper) == (2, 50, 13, 13)
+}
+
+#[cfg(native_hdr_embedded)]
+const EMBEDDED_HDR: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/native_hdr.rs"));
+#[cfg(not(native_hdr_embedded))]
+const EMBEDDED_HDR: &[(&str, &[u8])] = &[];
+
+// Only the dedicated pack can use this additional root parameter. Load it
+// atomically and include its actual bytes in the normal replacement identity.
+fn add_native_hdr(base: &mut Replacements, external: Option<&Path>) -> Result<(), String> {
+    let mut pack = Vec::new();
+    for hash in crate::tonemap::hashes() {
+        let path = external.unwrap_or(Path::new("embedded")).join(format!("{hash}.pixel.dxil"));
+        let result = if external.is_some() {
+            load_file(&path, true)
+        } else {
+            let (_, code) = EMBEDDED_HDR.iter().find(|(key, _)| *key == hash)
+                .ok_or_else(|| format!("missing embedded HDR shader {hash}"))?;
+            parse_file(&path, true, || Ok(code.to_vec()))
+        };
+        let (key, file) = result.map_err(|e| format!("{}: {e}", path.display()))?;
+        if !file.bindings.iter().any(native_register) {
+            return Err(format!("{}: missing b13 space50", path.display()));
+        }
+        file.validate_sidecars(true)?;
+        pack.push((key, file));
+    }
+    base.files.extend(pack);
+    Ok(())
 }
 
 // The launcher sets LARP_SHADER_REPLACE even for the default folder.
@@ -1215,13 +1273,21 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
 }
 
 fn load_file(path: &Path, bundled: bool) -> Result<(ReplacementKey, File), String> {
+    parse_file(path, bundled, || std::fs::read(path))
+}
+
+fn parse_file(
+    path: &Path,
+    bundled: bool,
+    read: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> Result<(ReplacementKey, File), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
     let Some((hash, stage, kind)) = key(name, ".dxil") else {
         return Err(
             "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.dxil (or .views, a declaration)".to_owned()
         );
     };
-    let mut bytes = std::fs::read(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut bytes = read().map_err(|e| format!("unreadable: {e}"))?;
     let c = Container::parse(&bytes).map_err(|e| format!("its container does not parse ({e})"))?;
     if c.size != bytes.len() {
         return Err(format!("{} bytes, its container {}", bytes.len(), c.size));
@@ -1530,11 +1596,14 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         with.promoted_table_srvs.push((t_reg, table_slot, entry, shape));
     }
     with.promoted_table_uavs.extend_from_slice(&file.tuavs);
+    let native = stage == "pixel" && crate::tonemap::role(hash).is_some();
     let undeclared = file.bindings.iter().find_map(|b| {
+        if native && native_register(b) { return None; }
         let unbounded = b.upper < b.lower || b.upper - b.lower >= 256;
         (unbounded || (b.lower..=b.upper).any(|r| !declared(&with, b, r))).then_some(b)
     });
     if let Some(b) = undeclared {
+        if native { crate::tonemap::fail(hash); }
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -1765,6 +1834,17 @@ pub(crate) fn report() {
 mod tests {
     use super::{File, ReplacementHash, Replacements, SHADOW, key, retired};
     use std::sync::OnceLock;
+
+    #[cfg(native_hdr_embedded)]
+    #[test]
+    fn native_hdr_embedded_pack_is_complete_and_valid() {
+        let mut base = Replacements { files: Default::default(), shadow_od: OnceLock::new() };
+        let before = base.identity(false);
+        super::add_native_hdr(&mut base, None).unwrap();
+        assert_eq!(base.files.len(), 14);
+        assert_eq!(base.files.len(), super::EMBEDDED_HDR.len());
+        assert_ne!(before, base.identity(false));
+    }
 
     #[test]
     fn facial_rig_requires_wave64_on_wine_and_the_portable_heap_layout() {

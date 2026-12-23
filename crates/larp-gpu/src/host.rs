@@ -3887,6 +3887,7 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
     let host = host_for(HostUse::Gameplay)?;
     static PREWARMED: std::sync::Once = std::sync::Once::new();
     PREWARMED.call_once(|| {
+        crate::tonemap::lut::prewarm(host);
         crate::query::prewarm(8);
         crate::detile_gpu::prewarm();
         if heap_scatter_on() {
@@ -9411,6 +9412,7 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    graded_take: Option<crate::graded_luts::Pending>,
     /// For `crate::copyback`: the textures the list moved into a write
     /// state, by resource, with their host copies.
     wrote: FastMap<usize, std::sync::Arc<crate::resource::HostTexture>>,
@@ -9581,6 +9583,7 @@ impl Deferred {
             textures,
             writes,
             backs,
+            graded_take,
             wrote,
             texture_backs,
             readbacks,
@@ -9606,6 +9609,7 @@ impl Deferred {
         textures.reuse();
         writes.reuse();
         backs.reuse();
+        *graded_take = None;
         wrote.reuse();
         texture_backs.reuse();
         readbacks.reuse();
@@ -12807,7 +12811,13 @@ fn read_backs(list: &HostList) {
     // what they held at its submission.
     #[cfg(feature = "diagnostics")]
     list.deferred().heap_constants.compare();
-    let texture_backs = std::mem::take(&mut list.deferred().texture_backs);
+    let (texture_backs, graded_take) = {
+        let mut d = list.deferred();
+        (std::mem::take(&mut d.texture_backs), d.graded_take.take())
+    };
+    if let Some(take) = graded_take {
+        take.land();
+    }
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
@@ -18834,6 +18844,10 @@ impl HostList {
         self.rt_write_epoch.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn queue_graded(&self, take: crate::graded_luts::Pending) {
+        self.deferred().graded_take = Some(take);
+    }
+
     /// The list's last use of `copy` ([`HostList::uses`]), if it has one:
     /// for the diagnostics that read a texture inside the list.
     #[cfg(feature = "diagnostics")]
@@ -22549,6 +22563,10 @@ impl Host {
         let enhanced = crate::dlss::nr::present(self, shown, size, format);
         let corrected = p.filter.present(self, enhanced.as_deref().unwrap_or(shown), size, format);
         let selected = corrected.or(enhanced);
+        // Grade once, after the optional game color filter and before FG/UI.
+        let selected = crate::dlss::nr::display::present(
+            self, selected.as_deref().unwrap_or(shown), size, format,
+        ).or(selected);
         let shown = selected.as_deref().unwrap_or(shown);
         let texture = &shown.texture;
         // Frame generation shows the frame itself, behind the frames it

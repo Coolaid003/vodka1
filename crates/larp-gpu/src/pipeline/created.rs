@@ -1043,6 +1043,65 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
     (records, whole as u64)
 }
 
+/// Build just the matching PSOs on the local adapter, without a game or a
+/// swap chain. The original cache is opened for reading only.
+#[test]
+#[ignore = "requires local shader/pipeline recordings and a D3D12 device"]
+fn native_hdr_recorded_pipelines() {
+    let dir = std::path::PathBuf::from(std::env::var_os("VODKA_HDR_RECORDS").unwrap());
+    let native = std::env::var("VODKA_HDR_NATIVE").as_deref() == Ok("1");
+    crate::tonemap::set_advanced(native);
+    crate::shader_cache::ask_vignette(false);
+    crate::shader_cache::ask_depth_of_field(false);
+    crate::shader_replace::open().unwrap();
+    assert_eq!(crate::tonemap::loaded_for_session(), native);
+    crate::shader_cache::prepare_host_for_cache().unwrap();
+    let wanted: HashSet<_> = crate::tonemap::hashes().collect();
+    let (list, _) = parse(&std::fs::read(dir.join(FILE)).unwrap());
+    let selected: Vec<_> = list.iter().filter(|p| p.shaders.iter()
+        .any(|(stage, hash)| *stage == "pixel" && wanted.contains(hash.as_str()))).collect();
+    let needed = selected.iter().flat_map(|p| p.shaders.iter().map(|(_,h)|h.as_str())).collect();
+    let input = BufReader::new(std::fs::File::open(dir.join(SHADERS_FILE)).unwrap());
+    let (mut stored, _) = parse_shaders(input, Some(&needed)).unwrap();
+    let mut seen = HashSet::new();
+    let mut count = 0;
+    let mut failed = 0;
+    for p in selected {
+        let shaders = p.shaders.iter().map(|(stage,key)| stored.get_mut(key).unwrap().resolve(stage))
+            .collect::<Vec<_>>();
+        let ps = shaders.iter().find(|s| s.stage == "pixel").unwrap();
+        let tr = ps.translated().expect("translate pixel");
+        let hash = ps.hash.clone();
+        if native {
+            let composite = crate::tonemap::COMPOSITES.contains(&hash.as_str());
+            let tables: Vec<_> = tr.host.user_data.iter()
+                .filter(|u| u.root == larp_shader::RootType::Table)
+                .map(|u| (u.index, u.slot)).collect();
+            assert_eq!(tables, if composite { vec![(8,0),(9,1)] } else { vec![(8,0)] });
+            assert_eq!(tr.host.static_samplers.len(), if composite { 3 } else { 1 });
+            assert!(tr.host.root_srvs.contains(&252));
+            assert_eq!(tr.host.root_srvs.contains(&253), hash != crate::tonemap::UI);
+        }
+        if seen.insert(hash.clone()) {
+            println!("HDR {hash}: replaced={} user={:?} srvs={:?} samplers={}", tr.replaced,
+                tr.host.user_data.iter().map(|u|(u.index,u.slot,u.root)).collect::<Vec<_>>(),
+                tr.host.root_srvs, tr.host.static_samplers.len());
+        }
+        let g = p.graphics().unwrap();
+        let pipeline = super::host::HostPipeline::new(&shaders, Some(&g), false);
+        if pipeline.as_ref().is_none_or(|pipe| !pipe.stages.iter().any(|s|
+            s.shader.hash == hash && s.hdr_param.map(|(_, role)| role) == crate::tonemap::role(&hash)
+                && !s.fallback && tr.replaced == native)) {
+            println!("FAILED HDR pipeline {hash}: {}",p.key());
+            failed += 1;
+        }
+        count += 1;
+    }
+    println!("Native HDR={native}, programs={}, pipelines={count}, failed={failed}",seen.len());
+    assert_eq!(seen.len(), wanted.len());
+    assert_eq!(failed, 0);
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::*;

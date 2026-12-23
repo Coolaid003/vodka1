@@ -88,6 +88,8 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 pub mod hdr;
+pub mod tonemap;
+pub(crate) mod graded_luts;
 mod finals;
 pub mod cardzones;
 mod fillclose;

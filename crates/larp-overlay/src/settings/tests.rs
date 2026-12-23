@@ -245,3 +245,33 @@ fn menu_hud_and_notices_share_background_opacity() {
         }
     }
 }
+
+fn hdr_page() -> SettingsView {
+    let mut view = page();
+    view.tabs = ["Graphics", "Display", "HDR", "Controls", "Key bindings", "Advanced", "DLSS 5"]
+        .map(String::from).into();
+    view.tab = 2;
+    view
+}
+
+#[test]
+fn seven_tabs_keep_full_names_and_a_separate_close_target() {
+    let view = hdr_page();
+    let mut right = LOGO.right();
+    for (i, rect) in tabs(&view) {
+        assert!(rect.x > right && rect.right() < CLOSE.x);
+        assert!(measure(&view.tabs[i], TAB) <= rect.inset(5.0).width);
+        assert_eq!(view.target(rect.center()), Some(Target::Tab(i)));
+        right = rect.right();
+    }
+    assert_eq!(view.target(CLOSE.center()), Some(Target::Close));
+}
+
+#[test]
+fn hdr_uses_the_standard_slider_geometry_and_hit_test() {
+    let hdr = hdr_page();
+    let track = control(&hdr, 3);
+    assert_eq!(track, control(&page(), 3));
+    assert!(matches!(hdr.target(track.center()), Some(Target::Slider(3, _))));
+    assert_eq!(hdr.slider_fraction(3, track.center()), 0.5);
+}

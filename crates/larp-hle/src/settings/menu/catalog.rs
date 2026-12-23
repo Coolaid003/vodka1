@@ -12,21 +12,28 @@ use super::controls::Id;
 pub(super) enum Tab {
     Graphics,
     Display,
+    Hdr,
     Controls,
     KeyBindings,
     Advanced,
+    Dlss,
 }
 
 impl Tab {
-    pub(super) const ALL: [Tab; 5] = [Self::Graphics, Self::Display, Self::Controls, Self::KeyBindings, Self::Advanced];
+    pub(super) const ALL: [Tab; 7] = [
+        Self::Graphics, Self::Display, Self::Hdr, Self::Controls,
+        Self::KeyBindings, Self::Advanced, Self::Dlss,
+    ];
 
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Graphics => "Graphics",
             Self::Display => "Display",
+            Self::Hdr => "HDR",
             Self::Controls => "Controls",
             Self::KeyBindings => "Key bindings",
             Self::Advanced => "Advanced",
+            Self::Dlss => "DLSS 5",
         }
     }
 }
@@ -50,13 +57,43 @@ const fn group(title: &'static str, items: &'static [Item]) -> Group {
 
 pub(super) fn groups(tab: Tab) -> &'static [Group] {
     match tab {
-        Tab::Graphics => &[IMAGE, SMOOTHNESS, DETAIL, EFFECTS, EXPERIMENTAL],
+        Tab::Graphics => &[IMAGE, SMOOTHNESS, DETAIL, EFFECTS],
         Tab::Display => &[SCREEN, BRIGHTNESS, CAMERA, OVERLAYS],
+        Tab::Hdr => &[HDR_OUTPUT, HDR_MAP, TUNING, HDR_GRADE, HDR_LIGHT, HDR_CONTRAST, HDR_COLOR],
         Tab::Controls => CONTROLS,
         Tab::KeyBindings => BINDINGS,
         Tab::Advanced => &[RENDERING, OVERRIDES, SHADOWS, LIGHTING, WATER, TEXTURES, WORLD],
+        Tab::Dlss => &[NEURAL, FIRST, SECOND, THIRD, FOURTH],
     }
 }
+
+const TUNING: Group = group("DLSS 5", &[
+    Item::Option("nr_input_mapping"),
+    Item::Option("nr_precision"),
+    Item::Option("nr_highlight_compression"),
+    Item::Option("nr_shadow_lift"),
+    Item::Option("nr_reconstruction"),
+    Item::Option("nr_black_protection"),
+]);
+
+macro_rules! pass {
+    ($title:literal, $pass:literal) => {
+        group($title, &[
+            Item::Option(concat!($pass, "style")),
+            Item::Option(concat!($pass, "intensity")),
+            Item::Option(concat!($pass, "local_tone")),
+            Item::Option(concat!($pass, "structure")),
+            Item::Option(concat!($pass, "skin")),
+            Item::Option(concat!($pass, "auto_mask")),
+            Item::Option(concat!($pass, "ui_correction")),
+        ])
+    };
+}
+
+const FIRST: Group = pass!("First pass", "nr_");
+const SECOND: Group = pass!("Second pass", "nr2_");
+const THIRD: Group = pass!("Third pass", "nr3_");
+const FOURTH: Group = pass!("Fourth pass", "nr4_");
 
 const OVERRIDES: Group = Group {
     title: "Engine overrides",
@@ -145,6 +182,10 @@ struct Entry {
 
 const fn row(label: &'static str, about: &'static str) -> Entry {
     Entry { words: Words { label, about }, kind: Kind::Stepper, visible: |_| true, descending: false }
+}
+
+const fn grade_slider(label: &'static str, about: &'static str) -> Entry {
+    row(label, about).slider().when(|v| v("hdr") > 0.0 && v("hdr_grade") > 0.0)
 }
 
 impl Entry {
@@ -243,36 +284,20 @@ options! {
         "rain_fix" => row("Rain fix",
             "Brings back missing rain in free roam. Missions and cutscenes keep their own rain."),
     }
-    EXPERIMENTAL("Experimental") {
-        "neural_rendering" => row("Neural Rendering",
+    NEURAL("Neural rendering") {
+        "neural_rendering" => row("Enable DLSS 5",
             "DLSS 5 lighting for RTX GPUs. Needs Windows and an upscaler. Uses a lot of GPU power and VRAM. \
              Download the runtimes on the launcher's System page first."),
         "neural_rendering_scale" => row("Neural Rendering resolution",
-            "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
+            "Sets model resolution for all passes from 25% to 100% in 1% steps. Lower values reduce GPU work and fine detail.")
             .slider().when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_passes" => row("Neural Rendering passes",
-            "Extra passes cost GPU time and VRAM. Cards with 8 GB or low available memory run at 1x even when you choose 2x or 3x.")
-            .when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_style" => row("Neural Rendering style",
-            "Natural keeps the game's exposure and colours. Standard and cinematic add stronger contrast and shadow darkening.")
-            .when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_strength" => row("Neural Rendering strength",
-            "Blends the neural picture with the game's own picture in linear light. Lower values keep more of the original lighting.")
-            .slider().when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_detail" => row("Neural Rendering detail",
-            "Fine surface detail and micro-contrast added by DLSS 5. Lower values reduce sharpening without lowering resolution.")
-            .slider().when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_local_tone" => row("Neural Rendering local tone",
-            "Local contrast and tone mapping strength applied by DLSS 5 (default 0%). Updates live without recreating the model.")
-            .slider().when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_skin_detail" => row("Neural Rendering skin detail",
-            "Detail strength on character skin: Auto follows the model default, or set 0% to 100% live without recreating the model.")
-            .when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_auto_mask" => row("Neural Rendering auto mask",
-            "Lets DLSS 5 automatically mask characters and foreground elements (default on). Updates live.")
-            .when(|v| v("neural_rendering") > 0.0),
-        "neural_rendering_preset" => row("Neural Rendering preset",
-            "Model variant: Auto lets the driver choose, A is the main model, and B is the lighter, faster model.")
+        "neural_rendering_passes" => row("Rendering passes",
+            "Each additional pass refines the previous result and adds GPU time and memory. Start with one for motion clarity."),
+        "nr_link_passes" => row("Use pass 1 for all",
+            "Keep all passes in sync with the first. Turn off to restore separate settings for each pass.")
+            .when(|v| v("neural_rendering_passes") > 1.0),
+        "nr_model_input" => row("Model input",
+            "Scene uses the upscaled scene. Graded includes tone mapping and color grading. Final image includes post effects such as bloom. Shared by SDR and HDR.")
             .when(|v| v("neural_rendering") > 0.0),
     }
     SCREEN("Screen") {
@@ -282,17 +307,70 @@ options! {
         "frame_rate" => row("Frame rate limit",
             "A steady lower limit can feel smoother than a higher frame rate that jumps around."),
     }
-    BRIGHTNESS("Brightness and HDR") {
+    BRIGHTNESS("SDR brightness") {
         "gamma" => row("Gamma", "Higher values look darker.").slider().when(|v| v("hdr") == 0.0),
+    }
+    HDR_OUTPUT("HDR output") {
         "hdr" => row("HDR", "Turn on HDR in the Windows display settings first."),
-        "hdr_peak_brightness" => row("Peak brightness",
-            "Set this to your display's maximum brightness. Too high can turn highlights plain white.")
+        "hdr_peak_brightness" => row("Game peak brightness",
+            "Set the game's highlight limit to your display's peak in nits.")
             .slider().when(|v| v("hdr") > 0.0),
-        "hdr_brightness" => row("Picture brightness", "Overall brightness in HDR.").slider().when(|v| v("hdr") > 0.0),
+        "hdr_brightness" => row("Picture brightness", "Scene brightness on the game's scale from 0 to 100. The default is 50.")
+            .slider().when(|v| v("hdr") > 0.0),
+        "hdr_paper_white" => row("HUD brightness", "White level for the HUD, menus and overlays in nits.")
+            .slider().when(|v| v("hdr") > 0.0),
         "hdr_black_level" => row("Black level", "Lower it for deeper blacks. Raise it if dark areas lose detail.")
             .slider().when(|v| v("hdr") > 0.0),
-        "hdr_paper_white" => row("HUD brightness", "Brightness of the HUD, the menus and these overlays.")
+    }
+    HDR_MAP("Scene tone mapping") {
+        "hdr_advanced" => row("Advanced HDR",
+            "Restart to switch between the original shaders and the advanced HDR controls. After enabling, adjust tone mapping and grading live.")
+            .when(|v| v("hdr") > 0.0),
+        "hdr_controls" => row("Settings mode",
+            "Simple links LUT edits. Intermediate shows separate tone and color sliders plus more grading controls. Advanced shows all. Changing this setting keeps your picture.")
+            .when(|v| v("hdr") > 0.0),
+        "hdr_mapper" => row("Tone mapper",
+            "Original uses the game's curve. Psycho offers HDR-LARP and RenoDX defaults. AgX Matched aligns 18% gray with Psycho. Reference keeps Blender's scale at 203 nits.")
+            .when(|v| v("hdr") > 0.0),
+        "hdr_scene_nits" => row("Scene paper white",
+            "Adjust scene brightness independently of the HUD. AgX Reference matches Blender at 203 nits and a 1000-nit peak.")
+            .slider().when(|v| v("hdr") > 0.0 && v("hdr_mapper") > 0.0),
+        "hdr_lut_tone" => row("Game LUT tone",
+            "Blend only the brightness change from the game's first LUT. Color casts use LUT color. Try a photo mode filter. Normal gameplay can show very little change.")
             .slider().when(|v| v("hdr") > 0.0),
+        "hdr_lut_color" => row("Game LUT color",
+            "Adjust color grading while keeping the tone blend. 0% removes the game's tint and 100% keeps it.")
+            .slider().when(|v| v("hdr") > 0.0 && v("hdr_controls") > 0.0),
+        "hdr_mapper_peak" => row("Peak brightness",
+            "Highlight limit for the scene curve in nits. Auto uses the display peak.")
+            .slider().when(|v| v("hdr") > 0.0 && v("hdr_mapper") > 0.0),
+        "hdr_mapper_flare" => row("Flare",
+            "Adjust shadows within the scene curve. Output grading runs afterwards.")
+            .slider().when(|v| v("hdr") > 0.0 && v("hdr_mapper") > 0.0),
+    }
+    HDR_GRADE("Color grading") {
+        "hdr_grade" => row("Grading",
+            "Adjust the final HDR image after tone mapping. Turn off to skip the extra processing.")
+            .when(|v| v("hdr") > 0.0),
+        "hdr_grade_strength" => grade_slider("Strength", "Blend the grade with the original picture. 0% shows the original and 100% applies all adjustments."),
+    }
+    HDR_LIGHT("Light") {
+        "hdr_grade_exposure" => grade_slider("Exposure", "Scale the brightness of the whole picture. 100% keeps the original brightness."),
+        "hdr_grade_shadows" => grade_slider("Shadows", "Raise to reveal detail in dark areas. Lower for deeper shadows. 100% is neutral."),
+        "hdr_grade_highlights" => grade_slider("Highlights", "Raise for brighter highlights. Lower to soften bright lights and reflections. 100% is neutral."),
+        "hdr_grade_black" => grade_slider("Black lift", "Raise black in 0.01 nit steps. The effect fades to zero at 1 nit. Check unlit areas, not midtones."),
+        "hdr_grade_flare" => grade_slider("Flare compensation", "Deepen shadows near black to reduce haze. Lower this if dark details disappear. Zero leaves shadows unchanged."),
+    }
+    HDR_CONTRAST("Contrast") {
+        "hdr_grade_global_contrast" => grade_slider("Global contrast", "Increase the difference between light and dark areas. 50 keeps the original contrast."),
+        "hdr_grade_contrast" => grade_slider("Shadow contrast", "Adjust contrast in dark areas. 100% keeps the original contrast."),
+        "hdr_grade_highlight_contrast" => grade_slider("Highlight contrast", "Adjust contrast within bright areas such as clouds and reflections. 50 keeps the original contrast."),
+    }
+    HDR_COLOR("Color") {
+        "hdr_grade_saturation" => grade_slider("Saturation", "Adjust color intensity. 0% gives grayscale and 100% keeps the original saturation."),
+        "hdr_grade_highlight_saturation" => grade_slider("Highlight saturation", "Adjust color intensity in bright areas. 50 keeps the original saturation."),
+        "hdr_grade_blowout" => grade_slider("Highlight blowout", "Fade the brightest colors toward white. Zero keeps their color."),
+        "hdr_grade_gamut" => grade_slider("Gamut compression", "Bring wide colors closer to BT.709. Zero keeps the full HDR gamut."),
     }
     CAMERA("Camera") {
         "first_person" => row("First-person view",
@@ -486,6 +564,34 @@ pub(super) fn words(key: &str) -> Words {
 
 pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
     Cow::Borrowed(match (key, text) {
+        ("hdr_grade_strength", _) => return format!("{text}%").into(),
+        ("hdr_grade_exposure", _) => {
+            let Ok(number) = text.parse::<f64>() else { return text.into() };
+            return format!("{:.0}%", 100.0 * number).into();
+        }
+        ("hdr_mapper", "native") => "Original",
+        ("hdr_mapper", "psychov35") => "Psycho HDR-LARP",
+        ("hdr_mapper", "psycho_reno") => "Psycho RenoDX",
+        ("hdr_mapper", "agx") => "AgX Reference",
+        ("hdr_mapper", "agx_matched") => "AgX Matched",
+        ("hdr_mapper_peak", "auto") => "Auto",
+        ("hdr_scene_nits" | "hdr_mapper_peak", _) => return format!("{text} nits").into(),
+        ("hdr_controls", "simple") => "Simple",
+        ("hdr_controls", "intermediate") => "Intermediate",
+        ("hdr_controls", "advanced") => "Advanced",
+        ("nr_input_mapping", "reno") => "Display (RenoDX)",
+        ("nr_input_mapping", "custom") => "Custom",
+        ("nr_precision", "standard") => "Standard (8-bit)",
+        ("nr_precision", "high") => "High (FP16)",
+        ("nr_reconstruction", "reno") => "Bounded Ratio",
+        ("nr_reconstruction", "bt2020") => "Bounded Ratio (BT.2020)",
+        ("nr_reconstruction", "direct") => "Direct",
+        ("nr_model_input", "scene") => "Scene",
+        ("nr_model_input", "graded") => "Graded",
+        ("nr_model_input", "final") => "Final image",
+        ("nr_style" | "nr2_style" | "nr3_style" | "nr4_style", "standard") => "Standard",
+        ("nr_style" | "nr2_style" | "nr3_style" | "nr4_style", "natural") => "Natural",
+        ("nr_style" | "nr2_style" | "nr3_style" | "nr4_style", "cinematic") => "Cinematic",
         ("panel_key", "pageup") => "Page Up",
         ("panel_key", "pagedown") => "Page Down",
         ("panel_key", "scrolllock") => "Scroll Lock",
@@ -512,7 +618,7 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
             _ => shift,
         },
         ("resolution", _) => return text.replace('x', "×").into(),
-        ("hdr_peak_brightness" | "hdr_paper_white", _) => return format!("{text} nits").into(),
+        ("hdr_peak_brightness" | "hdr_paper_white" | "hdr_grade_black", _) => return format!("{text} nits").into(),
         ("first_person_fov" | "frame_warp_reach", _) => return format!("{text}°").into(),
         (_, "dlss") => "DLSS",
         (_, "fsr") => "FSR",
@@ -534,9 +640,6 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
         (_, "ultra performance") => "Ultra performance",
         (_, "borderless") => "Borderless",
         (_, "windowed") => "Windowed",
-        ("neural_rendering_style", "natural") => "Natural",
-        ("neural_rendering_style", "standard") => "Standard",
-        ("neural_rendering_style", "cinematic") => "Cinematic",
         (_, "linear") => "Linear",
         (_, "quadratic") => "Quadratic",
         (_, "auto") => "Auto",
@@ -551,8 +654,13 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
 
 pub(super) fn kind(def: &Setting) -> Kind {
     match def.choices {
+        _ if matches!(def.key, "nr_highlight_compression" | "nr_shadow_lift" | "nr_black_protection") => Kind::Slider,
         _ if def.key == "resolution" => Kind::Fixed,
         [a, b] if (a.text, b.text) == ("off", "on") => Kind::Switch,
+        _ if matches!(def.target, larp_game::settings::Target::NeuralRenderingTuning { .. })
+            && (def.key.ends_with("_intensity")
+                || def.key.ends_with("_local_tone") || def.key.ends_with("_structure")
+                || def.key.ends_with("_skin")) => Kind::Slider,
         _ => entry(def.key).map_or(Kind::Stepper, |e| e.kind),
     }
 }
@@ -560,7 +668,7 @@ pub(super) fn kind(def: &Setting) -> Kind {
 pub(super) fn order(def: &Setting) -> Vec<usize> {
     let mut indices: Vec<_> = (0..def.choices.len()).collect();
     // Identifiers follow launcher order, not numeric magnitude.
-    if matches!(def.key, "neural_rendering_style" | "panel_key") {
+    if matches!(def.key, "panel_key" | "hdr_mapper") {
         return indices;
     }
     indices.sort_unstable_by(|&a, &b| def.choices[a].value.total_cmp(&def.choices[b].value));
@@ -575,7 +683,27 @@ pub(super) fn order(def: &Setting) -> Vec<usize> {
 }
 
 pub(super) fn relevant(key: &str, value: &dyn Fn(&str) -> f64) -> bool {
+    // Only show controls that can affect the selected processing path.
+    for (prefix, pass) in [("nr2_", 2.0), ("nr3_", 3.0), ("nr4_", 4.0)] {
+        if key.starts_with(prefix) {
+            return value("neural_rendering_passes") >= pass && value("nr_link_passes") == 0.0;
+        }
+    }
+    if TUNING.items.iter().any(|item| matches!(item, Item::Option(k) if *k == key)) {
+        return value("hdr") > 0.0 && value("neural_rendering") > 0.0 && match key {
+            "nr_highlight_compression" | "nr_shadow_lift" | "nr_black_protection" => value("nr_input_mapping") == 1.0,
+            _ => true,
+        };
+    }
+    let level = match key {
+        "hdr_mapper_flare" | "hdr_grade_exposure" | "hdr_grade_shadows" | "hdr_grade_highlights"
+        | "hdr_grade_contrast" => 1.0,
+        "hdr_grade_black" | "hdr_grade_flare" | "hdr_grade_highlight_contrast"
+        | "hdr_grade_highlight_saturation" | "hdr_grade_blowout" | "hdr_grade_gamut" => 2.0,
+        _ => 0.0,
+    };
     entry(key).is_none_or(|e| (e.visible)(value))
+        && (level == 0.0 || value("hdr_controls") >= level)
 }
 
 #[cfg(test)]
@@ -584,7 +712,7 @@ mod tests {
     use super::super::controls;
 
     #[test]
-    fn every_setting_and_control_appears_once_with_short_distinct_copy() {
+    fn every_setting_and_control_is_present_with_short_distinct_copy() {
         let mut expected: Vec<_> = definitions()
             .filter(|s| (!s.at_launch() && !s.ini_only()) || s.key == "resolution")
             .map(|s| Item::Option(s.key))
@@ -616,6 +744,45 @@ mod tests {
             }
         }
         assert!(expected.is_empty(), "missing rows: {expected:?}");
+    }
+
+    #[test]
+    fn numeric_neural_sliders_cover_every_hundredth_in_all_passes() {
+        for def in definitions().filter(|d| matches!(d.target, larp_game::settings::Target::NeuralRenderingTuning { .. })) {
+            let high = match def.key.split_once('_').unwrap().1 {
+                "intensity" | "skin" => 100,
+                "local_tone" | "structure" => 200,
+                _ => continue,
+            };
+            assert!(matches!(kind(def), Kind::Slider), "{}", def.key);
+            let skip = usize::from(def.key.ends_with("_skin"));
+            let values = &def.choices[skip..];
+            assert_eq!(values.len(), high + 1);
+            for (i, c) in values.iter().enumerate() {
+                assert_eq!(c.value, i as f64 / 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn only_active_unlinked_passes_have_separate_controls() {
+        for count in 1..=4 {
+            for linked in [false, true] {
+                let shown = |key| relevant(key, &|name| match name {
+                    "neural_rendering_passes" => count as f64,
+                    "nr_link_passes" => u8::from(linked) as f64,
+                    _ => panic!("unexpected key {name}"),
+                });
+                assert_eq!(shown("nr_link_passes"), count > 1);
+                for (pass, group) in [FIRST, SECOND, THIRD, FOURTH].iter().enumerate() {
+                    for &item in group.items {
+                        let Item::Option(key) = item else { panic!() };
+                        assert_eq!(shown(key), pass == 0 || (!linked && pass < count), "{key}");
+                    }
+                }
+            }
+        }
+        assert_eq!(choice("nr4_style", "natural"), "Natural");
     }
 
     #[test]
@@ -652,29 +819,72 @@ mod tests {
         assert_eq!(steps("upscaler_mode"), [
             "Ultra performance", "Performance", "Balanced", "Quality", "Ultra quality", "Native",
         ]);
-        assert_eq!(steps("neural_rendering_scale"), ["25%", "50%", "75%", "100%"]);
-        assert_eq!(steps("neural_rendering_passes"), ["1x", "2x", "3x"]);
-        assert_eq!(steps("neural_rendering_style"), ["Natural", "Standard", "Cinematic"]);
-        assert_eq!(steps("neural_rendering_strength"), ["20%", "40%", "60%", "80%", "100%"]);
-        assert_eq!(steps("neural_rendering_skin_detail"), ["Auto", "0%", "25%", "50%", "75%", "100%"]);
-        assert_eq!(steps("neural_rendering_auto_mask"), ["Off", "On"]);
+        let scales: Vec<Cow<'static, str>> = (25..=100).map(|n| format!("{n}%").into()).collect();
+        assert_eq!(steps("neural_rendering_scale"), scales);
+        assert_eq!(steps("nr_model_input"), ["Scene", "Graded", "Final image"]);
+        assert_eq!(steps("nr_input_mapping"), ["Display (RenoDX)", "Custom"]);
+        assert_eq!(steps("nr_reconstruction"), ["Bounded Ratio", "Bounded Ratio (BT.2020)", "Direct"]);
         assert_eq!(steps("panel_key"), [
             "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F11", "F12", "Insert",
             "Home", "End", "Page Up", "Page Down", "Pause", "Scroll Lock", "Print Screen", "Off",
         ]);
         assert_eq!(steps("perf_alerts"), ["Off", "Auto", "Always"]);
         assert_eq!(steps("display_mode"), ["Windowed", "Borderless"]);
+        assert_eq!(steps("hdr_mapper"), ["Original", "Psycho HDR-LARP", "Psycho RenoDX", "AgX Reference", "AgX Matched"]);
+        assert_eq!(steps("hdr_mapper_peak")[0], "Auto");
+        assert_eq!(choice("hdr_mapper_peak", "1020"), "1020 nits");
+        assert_eq!(choice("hdr_scene_nits", "203"), "203 nits");
+        assert_eq!(steps("hdr_grade"), ["Off", "On"]);
+        assert_eq!(steps("hdr_controls"), ["Simple", "Intermediate", "Advanced"]);
         let scales = steps("scaling_mode");
         assert_eq!(scales[0], "1/2");
         assert_eq!(scales.last().unwrap(), "1/1");
     }
 
     #[test]
-    fn visibility_follows_effective_values() {
-        for def in definitions().filter(|d| d.key.starts_with("neural_rendering_")) {
-            assert!(!relevant(def.key, &|_| 0.0), "{}", def.key);
-            assert!(relevant(def.key, &|key| if key == "neural_rendering" { 1.0 } else { 0.0 }), "{}", def.key);
+    fn neural_hdr_controls_follow_the_active_path() {
+        let visible = |key, hdr, nr, input| relevant(key, &|name| match name {
+            "hdr" => hdr,
+            "neural_rendering" => nr,
+            "nr_input_mapping" => input,
+            _ => panic!("unexpected dependency {name}"),
+        });
+        for hdr in [0., 1.] {
+            assert!(visible("nr_model_input", hdr, 1., 0.));
+            assert!(!visible("nr_model_input", hdr, 0., 0.));
         }
+        for item in TUNING.items {
+            let Item::Option(key) = item else { panic!() };
+            assert!(!visible(key, 0., 1., 1.));
+            assert!(!visible(key, 1., 0., 1.));
+        }
+        for input in [0., 1.] {
+            let shown = |key| visible(key, 1., 1., input);
+            for key in ["nr_highlight_compression", "nr_shadow_lift", "nr_black_protection"] {
+                assert_eq!(shown(key), input == 1., "{key}");
+            }
+        }
+    }
+
+    #[test]
+    fn lut_controls_show_one_slider_in_simple_and_two_otherwise() {
+        for hdr in [0, 1] {
+            for level in 0..=2 {
+                let shown = |key| relevant(key, &|name| match name {
+                    "hdr" => hdr as f64,
+                    "hdr_controls" => level as f64,
+                    "hdr_mapper" => 1.,
+                    _ => panic!("unexpected key {name}"),
+                });
+                assert_eq!(shown("hdr_mapper_flare"), hdr == 1 && level > 0);
+                assert_eq!(shown("hdr_lut_tone"), hdr == 1);
+                assert_eq!(shown("hdr_lut_color"), hdr == 1 && level > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_follows_effective_values() {
         for (key, parent, shown_when_on) in [
             ("upscaler_mode", "upscaler", true),
             ("upscaler_sharpening", "upscaler", true),
@@ -685,6 +895,9 @@ mod tests {
             ("hdr_brightness", "hdr", true),
             ("hdr_black_level", "hdr", true),
             ("hdr_paper_white", "hdr", true),
+            ("hdr_advanced", "hdr", true),
+            ("hdr_mapper", "hdr", true),
+            ("hdr_grade", "hdr", true),
             ("first_person_fov", "first_person", true),
             ("motion_blur_limit", "motion_blur", true),
             ("motion_blur_scale", "motion_blur", true),

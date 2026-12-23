@@ -536,14 +536,6 @@ export const worldFields: string[] = ['texture_detail', 'texture_sharpness', 'an
 export const neuralRenderingFields = [
   'neural_rendering',
   'neural_rendering_scale',
-  'neural_rendering_passes',
-  'neural_rendering_style',
-  'neural_rendering_strength',
-  'neural_rendering_detail',
-  'neural_rendering_local_tone',
-  'neural_rendering_skin_detail',
-  'neural_rendering_auto_mask',
-  'neural_rendering_preset',
 ]
 
 export const upscalingTabFields: string[] = [
@@ -609,14 +601,6 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
-  neural_rendering_passes: 'Stacks multiple DLSS 5 passes per frame. 2× and 3× deepen the look but cost more GPU time and VRAM (capped at 1× on 8 GB GPUs).',
-  neural_rendering_style: 'Natural preserves original exposure and colours. Standard and Cinematic add stronger contrast.',
-  neural_rendering_strength: 'Blends the neural result with the original picture in linear light.',
-  neural_rendering_detail: 'Controls fine surface micro-contrast without lowering resolution.',
-  neural_rendering_local_tone: 'Adjusts local contrast and tone mapping applied by DLSS 5.',
-  neural_rendering_skin_detail: 'Controls character skin detail independently of world micro-contrast.',
-  neural_rendering_auto_mask: 'Automatically masks characters and foreground elements.',
-  neural_rendering_preset: 'Preset B is lighter and faster than Preset A.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -719,60 +703,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
-  ],
-  neural_rendering_scale: [
-    { value: 'default', label: '100%', matches: ['default', '100%'] },
-    { value: '75%', label: '75%' },
-    { value: '50%', label: '50%' },
-    { value: '25%', label: '25%' },
-  ],
-  neural_rendering_passes: [
-    { value: 'default', label: '1×', matches: ['default', '1x'] },
-    { value: '2x', label: '2×' },
-    { value: '3x', label: '3×' },
-  ],
-  neural_rendering_style: [
-    { value: 'default', label: 'Natural', matches: ['default', 'natural'] },
-    { value: 'standard', label: 'Standard' },
-    { value: 'cinematic', label: 'Cinematic' },
-  ],
-  neural_rendering_strength: [
-    { value: 'default', label: '100%', matches: ['default', '100%'] },
-    { value: '80%', label: '80%' },
-    { value: '60%', label: '60%' },
-    { value: '40%', label: '40%' },
-    { value: '20%', label: '20%' },
-  ],
-  neural_rendering_detail: [
-    { value: 'default', label: '100%', matches: ['default', '100%'] },
-    { value: '75%', label: '75%' },
-    { value: '50%', label: '50%' },
-    { value: '25%', label: '25%' },
-    { value: '0%', label: '0%' },
-  ],
-  neural_rendering_local_tone: [
-    { value: 'default', label: '0%', matches: ['default', '0%'] },
-    { value: '25%', label: '25%' },
-    { value: '50%', label: '50%' },
-    { value: '75%', label: '75%' },
-    { value: '100%', label: '100%' },
-  ],
-  neural_rendering_skin_detail: [
-    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
-    { value: '0%', label: '0%' },
-    { value: '25%', label: '25%' },
-    { value: '50%', label: '50%' },
-    { value: '75%', label: '75%' },
-    { value: '100%', label: '100%' },
-  ],
-  neural_rendering_auto_mask: [
-    { value: 'default', label: 'On', matches: ['default', 'on'] },
-    { value: 'off', label: 'Off' },
-  ],
-  neural_rendering_preset: [
-    { value: 'default', label: 'Auto', matches: ['default', 'auto'] },
-    { value: 'A', label: 'A' },
-    { value: 'B', label: 'B' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
@@ -1031,6 +961,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
 export const percentageKeys = new Set([
+  'neural_rendering_scale',
   'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity', 'color_filter',
 ])
 

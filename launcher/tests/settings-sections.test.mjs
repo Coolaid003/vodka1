@@ -199,11 +199,17 @@ test('both curve controls select Linear for missing and explicit linear values',
 
 test('percentage sliders round-trip runtime choices and respect custom defaults', () => {
   assert.deepEqual([...percentageKeys].sort(), [
-    'color_filter', 'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
+    'color_filter', 'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'neural_rendering_scale', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
   ])
   for (const key of percentageKeys) {
     const name = title.split('key: "' + key + '"')[1].match(/choices: (\w+)/)[1]
-    const choices = [...title.split('const ' + name + ':')[1].split('];')[0].matchAll(/c\("(\d+%)"/g)].map(m => m[1])
+    const source = title.split('const ' + name + ':')[1].split('];')[0]
+    const choices = source.includes('percentages![')
+      ? [...source.split('percentages![')[1].matchAll(/\d+/g)].map(m => m[0] + '%')
+      : [...source.matchAll(/c\("(\d+%)"/g)].map(m => m[1])
+    if (key === 'neural_rendering_scale') {
+      assert.deepEqual(choices, Array.from({ length: 76 }, (_, i) => (i + 25) + '%'))
+    }
     if (key.endsWith('_stick_sensitivity')) {
       assert.deepEqual(choices, [
         '25%', '50%', '60%', '70%', '80%', '90%', '100%', '110%', '120%', '130%', '140%', '150%', '175%', '200%',
@@ -244,8 +250,8 @@ test('both DLSS 5 spellings find every neural rendering control in every languag
   globalThis.document = { documentElement: {} }
   const scale = { label: 'Neural Rendering resolution' }
   const keys = regular.map(m => m[1]).filter(key => key.startsWith('neural_rendering'))
-  assert.equal(keys.length, 10)
-  assert.deepEqual(settingsSections(definitions).find(s => s.id === 'graphics').keys.slice(-10), keys)
+  assert.deepEqual(keys, ['neural_rendering', 'neural_rendering_scale'])
+  assert.deepEqual(settingsSections(definitions).find(s => s.id === 'graphics').keys.slice(-keys.length), keys)
   try {
     for (const [language] of LAUNCHER_LANGUAGES) {
       if (language === 'auto') continue

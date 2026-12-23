@@ -595,10 +595,22 @@ try {
         Copy-Item -LiteralPath (Join-Path $repo $copies[$name]) -Destination (Join-Path $payload $name)
     }
     # Updaters through v0.7.7 only install known notice filenames. Include
-    # both new licenses in the notices file those updaters already install.
+    # shader and font credits in the notices file those updaters already install.
     $notices = Join-Path $payload 'licenses/D3D12MA-NOTICES.txt'
     $archivo = [IO.File]::ReadAllText((Join-Path $payload 'licenses/Archivo-OFL.txt'))
     [IO.File]::AppendAllText($notices, "`r`n`r`nArchivo`r`n`r`n$archivo")
+    $hdr = Join-Path $repo 'scripts/native-hdr/vendor/hdr-larp'
+    $credits = [IO.File]::ReadAllText((Join-Path $hdr 'README.md'))
+    $thirdParty = [IO.File]::ReadAllText((Join-Path $hdr 'THIRD_PARTY_NOTICES.txt'))
+    [IO.File]::AppendAllText($notices, "`r`n`r`n$credits`r`n`r`n$thirdParty")
+    $agx = [IO.File]::ReadAllText((Join-Path $repo 'scripts/native-hdr/vendor/agx/README.md'))
+    [IO.File]::AppendAllText($notices, "`r`n`r`n$agx")
+    $nrSource = [IO.File]::ReadAllText((Join-Path $repo 'crates/larp-gpu/src/dlss/nr/renodx.hlsli'))
+    $nr = [regex]::Match($nrSource, '\A(?://[^\r\n]*\r?\n)+').Value -replace '(?m)^// ?', ''
+    if (!$nr.Contains('MIT License') -or !$nr.TrimEnd().EndsWith('SOFTWARE.')) {
+        throw 'Check the RenoDX-DLSS5-Generic license header before packaging.'
+    }
+    [IO.File]::AppendAllText($notices, "`r`n`r`n$nr")
     $nis = [IO.File]::ReadAllText((Join-Path $payload 'licenses/NIS-LICENSE.txt'))
     $nis = $nis -replace '(?m)^// ?', ''
     [IO.File]::AppendAllText($notices, "`r`n`r`nNVIDIA Image Scaling (NIS)`r`n`r`n$nis")

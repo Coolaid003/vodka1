@@ -702,6 +702,19 @@ pub(super) struct Feature<Owner = direct::Session> {
     handle: usize,
 }
 
+impl<Owner> Feature<Owner> {
+    /// A backend may return an existing handle for identical dimensions.
+    /// Do not evaluate it twice or retire it twice, even on a failed create.
+    /// The new map still retires behind the list that tried to create it.
+    pub(super) fn distinct_from(&mut self, first: &Self) -> bool {
+        if self.handle != 0 && self.handle == first.handle {
+            self.handle = 0;
+            return false;
+        }
+        true
+    }
+}
+
 impl Feature {
     pub(super) fn prepare(
         session: &Arc<Backend>,
@@ -843,11 +856,13 @@ mod tests {
                 destroy,
             },
         };
-        let mut retiring = vec![
-            (1, feature(&compat, 1)),
-            (2, feature(&ngx, 2)),
-            (3, feature(&compat, 3)),
-        ];
+        let first = feature(&compat, 1);
+        let mut second = feature(&compat, 3);
+        assert!(second.distinct_from(&first));
+        let mut alias = feature(&compat, 4);
+        alias.handle = first.handle;
+        assert!(!alias.distinct_from(&first));
+        let mut retiring = vec![(1, first), (2, feature(&ngx, 2)), (3, second), (3, alias)];
         drop((ngx, compat));
         EVENTS.with_borrow(|v| assert!(v.is_empty()));
         retiring.retain(|(fence, _)| *fence > 2);
@@ -864,7 +879,15 @@ mod tests {
         });
         drop(retiring);
         EVENTS.with_borrow(|v| {
-            assert_eq!(&v[4..], &[("direct", 3), ("destroy", 103), ("shutdown", 0)])
+            assert_eq!(
+                &v[4..],
+                &[
+                    ("direct", 3),
+                    ("destroy", 103),
+                    ("destroy", 104),
+                    ("shutdown", 0)
+                ]
+            )
         });
     }
 

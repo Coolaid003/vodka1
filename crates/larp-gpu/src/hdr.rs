@@ -6,7 +6,7 @@
 //! Ported from Darner / bandaid (`hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -27,17 +27,22 @@ pub fn ask_hdr(on: bool) {
     HDR_ASKED.store(if on { 2 } else { 1 }, Ordering::Release);
 }
 
-/// Whether HDR10 output was opted in via `LARP_HDR=1` or `settings.ini` (`hdr = on`).
+/// Read both supported overrides without initializing the process-wide
+/// HDR decision. Offline preparation runs before the first HDR query.
+pub fn hdr_override() -> Option<(&'static str, String, bool)> {
+    for name in ["LARP_HDR", "DARNER_HDR"] {
+        if let Ok(text) = std::env::var(name) {
+            let enabled = asked_on(&text);
+            return Some((name, text, enabled));
+        }
+    }
+    None
+}
+
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        if let Ok(v) = std::env::var("LARP_HDR") {
-            return asked_on(&v);
-        }
-        if let Ok(v) = std::env::var("DARNER_HDR") {
-            return asked_on(&v);
-        }
-        HDR_ASKED.load(Ordering::Acquire) == 2
+        hdr_override().map_or_else(|| HDR_ASKED.load(Ordering::Acquire) == 2, |(_, _, on)| on)
     })
 }
 
@@ -50,10 +55,128 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+// Signed byte offsets from neutral, three per word. Bits 30-31 select
+// the mode. The shader consumes both words from the same atomic snapshot.
+static GRADE: AtomicU64 = AtomicU64::new(0);
+
+// Seven signed byte offsets from neutral. Zero keeps the original shader path,
+// including existing INIs that specify only the six original controls.
+static GRADE_EXTRA: AtomicU64 = AtomicU64::new(0);
+
+fn extra_field(key: &str, value: Option<f64>) -> Option<(u32, u64)> {
+    let (shift, default, step, min, max) = match key {
+        "hdr_grade_exposure" => (0, 1., 0.01, -50., 100.),
+        "hdr_grade_global_contrast" => (8, 50., 1., -50., 50.),
+        "hdr_grade_highlight_contrast" => (16, 50., 1., -50., 50.),
+        "hdr_grade_highlight_saturation" => (24, 50., 1., -50., 50.),
+        "hdr_grade_blowout" => (32, 0., 1., 0., 100.),
+        "hdr_grade_flare" => (40, 0., 1., 0., 100.),
+        "hdr_grade_strength" => (48, 100., 1., -100., 0.),
+        _ => return None,
+    };
+    let v = value.filter(|v| v.is_finite()).unwrap_or(default);
+    let delta = ((v - default) / step).round().clamp(min, max) as i8;
+    Some((shift, u64::from(delta as u8)))
+}
+
+pub(crate) fn grade_extra() -> u64 {
+    GRADE_EXTRA.load(Ordering::Relaxed)
+}
+
+fn grade_edit(previous: u64, key: &str, value: Option<f64>) -> u64 {
+    let (shift, neutral, step, min, max) = match key {
+        "hdr_grade" => (30, 0., 1., 0., 2.),
+        "hdr_grade_shadows" => (0, 100., 1., -50., 100.),
+        "hdr_grade_contrast" => (8, 100., 1., -40., 40.),
+        "hdr_grade_black" => (16, 0., 0.01, 0., 10.),
+        "hdr_grade_saturation" => (32, 100., 1., -100., 100.),
+        "hdr_grade_gamut" => (40, 0., 1., 0., 100.),
+        "hdr_grade_highlights" => (48, 100., 1., -29., 41.),
+        _ => return previous,
+    };
+    let v = value.filter(|v| v.is_finite()).unwrap_or(neutral);
+    let delta = ((v - neutral) / step).round().clamp(min, max) as i8;
+    let mask = if shift == 30 { 3u64 } else { 255 };
+    (previous & !(mask << shift)) | (u64::from(delta as u8) << shift)
+}
+
+pub fn ask_grade(key: &str, value: Option<f64>) {
+    if let Some((shift, byte)) = extra_field(key, value) {
+        let _ = GRADE_EXTRA.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            Some((old & !(255u64 << shift)) | (byte << shift))
+        });
+        return;
+    }
+    let _ = GRADE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+        Some(grade_edit(old, key, value))
+    });
+}
+
+pub(crate) fn grade() -> u64 {
+    GRADE.load(Ordering::Relaxed)
+}
+
+#[test]
+fn extended_grade_defaults_limits_and_signed_bytes() {
+    for (i, (key, neutral, lo, hi)) in [
+        ("hdr_grade_exposure", 1., -50i8, 100i8),
+        ("hdr_grade_global_contrast", 50., -50, 50),
+        ("hdr_grade_highlight_contrast", 50., -50, 50),
+        ("hdr_grade_highlight_saturation", 50., -50, 50),
+        ("hdr_grade_blowout", 0., 0, 100),
+        ("hdr_grade_flare", 0., 0, 100),
+        ("hdr_grade_strength", 100., -100, 0),
+    ].into_iter().enumerate() {
+        let field = |v| extra_field(key, v).unwrap();
+        for v in [None, Some(neutral), Some(f64::NAN)] {
+            assert_eq!(field(v), (8 * i as u32, 0));
+        }
+        assert_eq!(field(Some(-999.)).1 as i8, lo);
+        assert_eq!(field(Some(999.)).1 as i8, hi);
+    }
+    assert_eq!(extra_field("hdr_grade_exposure", Some(1.1)), Some((0, 10)));
+    assert_eq!(extra_field("hdr_grade_exposure", Some(0.99)), Some((0, 255)));
+    assert!(extra_field("hdr_grade_contrast", Some(92.)).is_none());
+}
+
+#[test]
+fn grade_percentages_are_exact_and_independent_across_mode_changes() {
+    for (key, neutral, lo, hi, shift) in [
+        ("hdr_grade_shadows", 100, 50, 200, 0),
+        ("hdr_grade_contrast", 100, 60, 140, 8),
+        ("hdr_grade_saturation", 100, 0, 200, 32),
+        ("hdr_grade_gamut", 0, 0, 100, 40),
+        ("hdr_grade_highlights", 100, 71, 141, 48),
+    ] {
+        let mask = 255u64 << shift;
+        let mut bits = 0x0055_aa55_aabb_ccddu64;
+        let neighbors = bits & !mask;
+        for v in lo..=hi {
+            bits = grade_edit(bits, key, Some(v as f64));
+            assert_eq!(bits & !mask, neighbors);
+            let split = grade_edit(bits, "hdr_grade", Some(2.));
+            assert_eq!((split >> shift) as i8 as i32, v - neutral);
+        }
+        assert_eq!(grade_edit(bits, key, None), neighbors);
+    }
+}
+
+#[test]
+fn grade_preserves_black_lift_and_resets_mode_independently() {
+    let bits = grade_edit(0, "hdr_grade_black", Some(0.07));
+    assert_eq!(bits, 7 << 16);
+    let split = grade_edit(bits, "hdr_grade", Some(2.));
+    assert_eq!(split, bits | (2 << 30));
+    assert_eq!(grade_edit(split, "hdr_grade", None), bits);
+    assert_eq!(grade_edit(split, "hdr_grade", Some(f64::NAN)), bits);
+    assert_eq!(grade_edit(0, "hdr_grade_black", Some(-0.01)), 0);
+    assert_eq!(grade_edit(0, "hdr_grade_gamut", Some(120.)), 100 << 40);
+}
+
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
     if hdr_active() {
-        format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+        format!("Active: HDR10 (HUD white {:.0} nits).", paper_white())
     } else if hdr_enabled() {
         "Requested, but Windows HDR is off on this display (running SDR).".into()
     } else {

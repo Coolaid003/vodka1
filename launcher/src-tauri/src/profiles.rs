@@ -444,12 +444,12 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                 restore.context("profile-rollback")?;
                 return Err(error);
             }
-            return Ok((config, settings::parse(&after)));
+            return Ok((config, settings::with_pass_count(settings::parse(&after), &after)));
         }
         values = settings::parse(&after);
     }
     config.save(base)?;
-    Ok((config, values))
+    Ok((config, settings::with_pass_count(values, original.as_deref().unwrap_or_default())))
 }
 
 pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
@@ -470,7 +470,8 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
     let settings = if config.paths.data_dir.as_os_str().is_empty() {
         Values::new()
     } else {
-        settings::load(&crate::config::data_dir(&config.paths.data_dir)?)?
+        let data = crate::config::data_dir(&config.paths.data_dir)?;
+        settings::parse(&settings::read_optional(&settings::path(&data))?)
     };
     let mut json = serde_json::to_vec_pretty(&ProfileFile {
         name: config.active_profile,

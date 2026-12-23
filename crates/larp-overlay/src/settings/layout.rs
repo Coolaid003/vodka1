@@ -26,9 +26,18 @@ pub(super) const RESET: &str = "Reset to default";
 pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> + '_ {
     const GAP: f32 = 2.0;
     let mut x = LOGO.right() + 16.0;
+    // Reserve the text of every tab first. Long names such as "Key bindings"
+    // need more than an equal share even when the whole strip fits easily.
+    let count = view.tabs.len().max(1) as f32;
+    let text: f32 = view.tabs.iter().map(|name| measure(name, TAB)).sum();
+    let space = (CLOSE.x - x - text) / count - GAP;
     view.tabs.iter().enumerate().map(move |(i, name)| {
-        let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
-        let width = (measure(name, TAB) + 32.0).min(available.max(0.0));
+        let width = if space >= 10.0 {
+            measure(name, TAB) + space.min(32.0)
+        } else {
+            let available = (CLOSE.x - x) / (view.tabs.len() - i) as f32 - GAP;
+            (measure(name, TAB) + 32.0).min(available.max(0.0))
+        };
         let rect = Rect::new(x, CLOSE.y, width, CLOSE.height);
         x = rect.right() + GAP;
         (i, rect)

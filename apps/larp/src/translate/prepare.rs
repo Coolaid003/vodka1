@@ -819,14 +819,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             while let Some((bytes, hash)) = queue.take(&slots) {
                 let size = bytes.capacity();
                 let before = Instant::now();
-                let mut shader = d3d12x::warm_container(&bytes);
+                let hex = hash.to_hex();
+                let name = &hex[..16];
+                let mut shader = larp_gpu::pipeline::warm_for_preparation(&bytes, name);
                 let shader_time = before.elapsed();
                 let mut pipeline_time = Duration::ZERO;
                 let mut check = PipelineCheck::NotRequested;
                 if let (Some(device), Some(journal)) = (&device, &journal) {
                     let before = Instant::now();
-                    let hex = hash.to_hex();
-                    let name = &hex[..16];
                     let used = !drawn.is_empty() && drawn.contains(name);
                     // An untranslated program can still have a replacement with
                     // its own interface. Only then do we learn its stage here.
