@@ -412,7 +412,7 @@ pub(crate) fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Optio
 /// Undo DXVK's `dxgi.hideNvidiaGpu` (on by default): under Wine its
 /// `dxgi.dll` reports an NVIDIA card as an RX 6700 XT (`0x1002:0x73df`) but
 /// keeps the real adapter name. Read as AMD, the host would get the RDNA 2
-/// shader workarounds and lose the NVIDIA paths (#2543). Only under Wine,
+/// shader workarounds and lose the NVIDIA paths. Only under Wine,
 /// and only when the name says NVIDIA, so a real AMD card is never touched.
 /// Apply it to every adapter description read before vendor checks.
 pub(crate) fn unspoof(desc: &mut windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1) {
@@ -425,12 +425,16 @@ fn unspoof_on(desc: &mut windows::Win32::Graphics::Dxgi::DXGI_ADAPTER_DESC1, win
     }
     let name = String::from_utf16_lossy(&desc.Description);
     if name.trim_start().to_ascii_uppercase().starts_with("NVIDIA") {
-        tracing::warn!(
-            name = name.trim_end_matches('\0'),
-            device = format_args!("{:#06x}", desc.DeviceId),
-            "host device: DXGI reports an NVIDIA adapter as AMD (DXVK dxgi.hideNvidiaGpu); treating it as \
-             NVIDIA. Set dxgi.hideNvidiaGpu = False in dxvk.conf to silence this"
-        );
+        // Every adapter query comes through here: say it once.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                name = name.trim_end_matches('\0'),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                "host device: DXGI reports an NVIDIA adapter as AMD (DXVK dxgi.hideNvidiaGpu); treating it as \
+                 NVIDIA. Set dxgi.hideNvidiaGpu = False in dxvk.conf to silence this"
+            );
+        });
         desc.VendorId = NVIDIA;
         desc.DeviceId = 0;
     }
